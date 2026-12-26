@@ -5,16 +5,19 @@
     py cover_fill.py --tidy "C:\\path\\to\\Music"   rename cover files to cover.*, remove extras
     py cover_fill.py "C:\\path\\to\\Music"          search, review in browser, apply
     py cover_fill.py --onlynocover "C:\\path\\to\\Music"   same, but only folders with no cover.* file
+    py cover_fill.py --match "C:\\path\\to\\Music"  find songs whose art differs from the cover.* file
     py cover_fill.py --undo cover_fill_log_XXXX.json  reverse a run
 
 Neither step changes anything until you approve it.
-Only MP3s with NO embedded cover are changed, and only the cover is added.
+Only MP3s with NO embedded cover are changed, except by --match, which can
+replace art you tell it to. No other tags are ever changed.
 cover.jpg/.png is also saved in the album folder if there isn't one already.
 Covers come from the public Deezer and iTunes search services; the only thing
 sent to them is the artist and album text.
 """
 import argparse
 import difflib
+import hashlib
 import html
 import io
 import json
@@ -71,6 +74,15 @@ def image_mime(data):
     return None
 
 
+def usable(data):
+    """JPEG and PNG pass through; WebP and others are converted to JPEG."""
+    if image_mime(data):
+        return data
+    buf = io.BytesIO()
+    Image.open(io.BytesIO(data)).convert("RGB").save(buf, "JPEG", quality=92)
+    return buf.getvalue()
+
+
 _pasted = {}
 
 
@@ -86,13 +98,10 @@ def fetch_pasted(url):
         raise ValueError(f"That site refused the download (error {e.code}). Try another image.")
     except (OSError, ValueError) as e:
         raise ValueError(f"Couldn't download that image ({e}).")
-    if not image_mime(data):             # WebP and others: convert to JPEG
-        try:
-            buf = io.BytesIO()
-            Image.open(io.BytesIO(data)).convert("RGB").save(buf, "JPEG", quality=92)
-            data = buf.getvalue()
-        except Exception:
-            raise ValueError("That address is a web page or something else, not an image.")
+    try:
+        data = usable(data)
+    except Exception:
+        raise ValueError("That address is a web page or something else, not an image.")
     _pasted[url] = data
     return data
 
@@ -270,29 +279,45 @@ def local(data, label):
             "source": "Your files", "strong": not small, "score": 0}
 
 
-def embed(path, data, mime):
-    """Add a front cover without touching other tags or changing ID3 version."""
+def open_tags(path):
+    """Return (tags, ID3 minor version), unconverted so other tags stay as they are."""
     try:
-        head = ID3(path, translate=False)
-        major = head.version[1]
+        tags = ID3(path, translate=False)
     except ID3NoHeaderError:
-        head, major = ID3(), 3
-    if major == 2:                       # very old tags: must be converted
-        head = ID3(path)
-        head.update_to_v23()
-        major = 3
-    if head.getall("APIC"):
-        return False
-    head.add(APIC(encoding=0, mime=mime, type=3, desc="", data=data))
-    head.save(path, v2_version=major)
-    if not ID3(path).getall("APIC"):
+        return ID3(), 3
+    if tags.version[1] == 2:             # very old tags: must be converted
+        tags = ID3(path)
+        tags.update_to_v23()
+        return tags, 3
+    return tags, tags.version[1]
+
+
+def front(tags):
+    """The front cover frame, or the first picture if none is marked as front."""
+    pics = tags.getall("APIC")
+    return next((p for p in pics if p.type == 3), pics[0] if pics else None)
+
+
+def embed(path, data, mime, replace=False):
+    """Add a front cover, or swap it if replace. Returns (changed, old frame)."""
+    tags, major = open_tags(path)
+    old = front(tags)
+    if old is not None:
+        if not replace:
+            return False, None
+        for key in [k for k, v in tags.items() if v is old]:
+            del tags[key]
+    tags.add(APIC(encoding=0, mime=mime, type=3, desc="", data=data))
+    tags.save(path, v2_version=major)
+    now = front(ID3(path))
+    if now is None or now.data != data:
         raise OSError("cover did not save")
-    return True
+    return True, old
 
 
 # ---------- apply / undo ----------
 def apply_choices(groups, choices, state, log_path):
-    log = {"files": [], "covers": [], "moves": []}
+    log = {"files": [], "covers": [], "moves": [], "replaced": []}
     state.update(total=len(choices), done=0, songs=0, saved=0, errors=[], finished=False)
     for gid, choice in choices.items():
         g = groups[int(gid)]
@@ -306,17 +331,22 @@ def apply_choices(groups, choices, state, log_path):
             mime = image_mime(data)
             if not mime:
                 raise ValueError("that address isn't a JPEG or PNG image")
-            for p in g["files"]:
+            match = "art" in g
+            songs = [p for p, k in g["art"] if k is None or k != choice] if match else g["files"]
+            for p in songs:
                 try:
-                    if embed(p, data, mime):
+                    changed, old_art = embed(p, data, mime, replace=match)
+                    if old_art is not None:
+                        log["replaced"].append(save_art(p, old_art, log_path))
+                    elif changed:
                         log["files"].append(str(p))
-                        state["songs"] += 1
+                    state["songs"] += changed
                 except Exception as e:
                     state["errors"].append(f"{p}: {e}")
             if g["single"]:
                 # a low-quality cover file gives way to the better one just chosen
                 old = next((c for c in g["candidates"] if "is_file" in c), None)
-                if old and not old["strong"] and data != old["data"]:
+                if old and data != old["data"] and (match or not old["strong"]):
                     set_aside(old["is_file"], log_path, log)
                 have = {n.lower() for n in os.listdir(g["folder"])}
                 if not have & {"cover.jpg", "cover.jpeg", "cover.png"}:
@@ -336,6 +366,16 @@ def apply_choices(groups, choices, state, log_path):
     print(f"Undo log: {log_path}\nYou can close this window.")
 
 
+def save_art(song, frame, log_path):
+    """Keep replaced art so --undo can restore it."""
+    base = log_path.with_name(log_path.stem.replace("_log_", "_removed_")) / "song art"
+    base.mkdir(parents=True, exist_ok=True)
+    out = base / (hashlib.sha1(frame.data).hexdigest()[:16] + ".img")
+    if not out.exists():
+        out.write_bytes(frame.data)
+    return [str(song), str(out), frame.mime, int(frame.type), frame.desc]
+
+
 def undo(log_file):
     log = json.loads(Path(log_file).read_text(encoding="utf-8"))
     moves = log.get("moves", [])
@@ -350,6 +390,19 @@ def undo(log_file):
             print("  ERROR", f, e)
     for f in log["covers"]:
         Path(f).unlink(missing_ok=True)
+    for f, img, mime, kind, desc in log.get("replaced", []):
+        try:
+            t, major = open_tags(f)
+            now = front(t)
+            for key in [k for k, v in t.items() if v is now]:
+                del t[key]
+            t.add(APIC(encoding=0 if desc.isascii() else 1, mime=mime, type=kind, desc=desc,
+                       data=Path(img).read_bytes()))
+            t.save(f, v2_version=major)
+        except Exception as e:
+            print("  ERROR", f, e)
+    if log.get("replaced"):
+        print(f"Restored the original art in {len(log['replaced'])} songs.")
     back = 0
     for src, dst, attrs in reversed(moves):
         try:
@@ -401,14 +454,16 @@ def look(path):
         px = list(im.convert("RGB").resize((16, 16), Image.Resampling.BOX).tobytes())
     if fmt not in EXT:
         raise ValueError(f"unsupported image type {fmt}")
-    return {"path": Path(path), "ext": EXT[fmt], "size": size, "px": px,
-            "bytes": os.path.getsize(path)}
+    return {"path": None if isinstance(path, io.BytesIO) else Path(path), "ext": EXT[fmt],
+            "size": size, "px": px,
+            "bytes": 0 if isinstance(path, io.BytesIO) else os.path.getsize(path)}
 
 
 def same_picture(a, b):
     ra, rb = a["size"][0] / a["size"][1], b["size"][0] / b["size"][1]
-    diff = sum(abs(x - y) for x, y in zip(a["px"], b["px"])) / len(a["px"])
-    return abs(ra - rb) < 0.12 and diff < 12
+    diffs = [abs(x - y) for x, y in zip(a["px"], b["px"])]
+    # the second test catches mostly-black covers that differ only in one spot
+    return abs(ra - rb) < 0.12 and sum(diffs) / len(diffs) < 12 and max(diffs) < 70
 
 
 def plan_tidy(root):
@@ -515,6 +570,79 @@ def tidy(root, log_path):
               "Delete that folder when you're happy with the result.")
 
 
+# ---------- compare song art with the cover file ----------
+def scan_match(root):
+    """Return (albums whose songs don't all match cover.*, notes, folders checked)."""
+    groups, notes, checked = [], [], 0
+    for folder, dirs, names in os.walk(root):
+        dirs.sort()
+        songs = [n for n in sorted(names) if n.lower().endswith(".mp3") and not n.startswith("._")]
+        covers = [n for n in names if has_cover_file([n])]
+        if not songs or not covers:
+            continue
+        if len(covers) > 1:
+            notes.append((folder, "more than one cover file; run --tidy first"))
+            continue
+        cover = Path(folder, covers[0])
+        try:
+            pics = [look(cover)]
+            cands = [local(usable(cover.read_bytes()), "")]
+        except Exception as e:
+            notes.append((folder, f"can't read {cover.name} ({type(e).__name__})"))
+            continue
+        checked += 1
+        print(f"\r  {checked} folders checked", end="", flush=True)
+        art, tagged, users = [], [], defaultdict(list)
+        missing = unreadable = 0
+        for n in songs:
+            p = Path(folder, n)
+            try:
+                tags = read_tags(p)
+            except Exception as e:
+                notes.append((str(p), f"not readable as an MP3 ({type(e).__name__})"))
+                continue
+            tagged.append(tags)
+            f, k = front(tags), None
+            if f is None:
+                missing += 1
+            else:
+                try:
+                    pic = look(io.BytesIO(f.data))
+                    k = next((i for i, q in enumerate(pics) if same_picture(pic, q)), None)
+                    if k is None:
+                        cands.append(local(usable(f.data), ""))
+                        pics.append(pic)
+                        k = len(pics) - 1
+                    users[k].append(n)
+                except Exception:
+                    unreadable += 1
+            art.append((p, k))
+        if all(k == 0 for _, k in art):
+            continue
+        albums = {norm(text(t, "TALB")) for t in tagged} - {""}
+        if len(albums) > 1:
+            notes.append((folder, "songs from more than one album here; left alone"))
+            continue
+        pick = lambda *keys: next((text(t, k) for k in keys for t in tagged if text(t, k)), "")
+        for k, c in enumerate(cands):
+            who = users[k]
+            c["album"] = f"The folder's {cover.name}" if k == 0 else "Art in: " + ", ".join(who[:3]) + (
+                f" and {len(who) - 3} more" if len(who) > 3 else "")
+            c["artist"] += f", {len(who)} song{'' if len(who) == 1 else 's'}"
+            # preselect the cover file only if at least half the songs with art agree with it
+            c["strong"] = k == 0 and 2 * len(who) >= len(art) - missing - unreadable
+        cands[0]["is_file"] = str(cover)
+        different = sum(len(v) for k, v in users.items() if k)
+        parts = [f"{different} with different art"] * bool(different) + [
+            f"{missing} with no art"] * bool(missing) + [f"{unreadable} with unreadable art"] * bool(unreadable)
+        groups.append({"folder": folder, "files": [p for p, k in art if k != 0], "count": len(art),
+                       "art": art, "need": f"{len(art)} songs: " + ", ".join(parts),
+                       "album": pick("TALB") or Path(folder).name, "artist": pick("TPE2", "TPE1"),
+                       "candidates": cands, "single": True, "errors": []})
+    print()
+    return groups, notes, checked
+
+
 # ---------- review page ----------
 CSS = """
 :root{color-scheme:light dark}*{box-sizing:border-box}
@@ -564,7 +692,8 @@ def page(groups, problems, token):
     out = []
     for i in order:
         g = groups[i]
-        need = (f'{len(g["files"])} of {g["count"]} songs need a cover' if g["files"]
+        match = "art" in g
+        need = e(g["need"]) if match else (f'{len(g["files"])} of {g["count"]} songs need a cover' if g["files"]
                 else "Songs already have covers; the folder needs a cover file")
         strong = next((k for k, c in enumerate(g["candidates"]) if c["strong"]), None)
         cards = []
@@ -574,8 +703,10 @@ def page(groups, problems, token):
                          f'<img loading=lazy referrerpolicy=no-referrer src="{e(src)}" alt=""><b>{e(c["album"])}</b><br>'
                          f'{e(c["artist"])}<br><span class=dim>{e(c["source"])}</span></label>')
         cards.append(f'<label class=c><input type=radio name=g{i} value=""{" checked" if strong is None else ""}>'
-                     '<span class=none>No cover</span>Skip this album</label>')
+                     + ('<span class=none>No change</span>Leave as is</label>' if match
+                        else '<span class=none>No cover</span>Skip this album</label>'))
         note = "" if strong is not None else (
+            '<p class=flag>Most songs disagree with the cover file. Pick the right picture.</p>' if match else
             '<p class=flag>Not sure about this one. Pick a cover or paste one.</p>' if g["candidates"]
             else '<p class=flag>Nothing found. Paste an image address if you have one.</p>')
         out.append(f'<section data-g={i}><h2>{e(g["album"])}</h2><p>{e(g["artist"]) or "Unknown artist"}</p>'
@@ -661,11 +792,13 @@ def main():
     ap.add_argument("--undo", metavar="LOG", help="reverse an earlier run")
     ap.add_argument("--tidy", action="store_true",
                     help="rename cover images to cover.* and remove duplicates")
+    ap.add_argument("--match", action="store_true",
+                    help="find songs whose embedded art differs from the folder's cover.* file")
     ap.add_argument("--onlynocover", action="store_true",
                     help="only look at folders that have no cover.* image file")
     a = ap.parse_args()
-    if a.tidy and a.onlynocover:
-        ap.error("use --tidy and --onlynocover in separate runs")
+    if a.tidy + a.onlynocover + a.match > 1:
+        ap.error("use only one of --tidy, --onlynocover and --match at a time")
     if a.undo:
         return undo(a.undo)
     if not a.folder or not Path(a.folder).is_dir():
@@ -677,14 +810,18 @@ def main():
         return tidy(a.folder, log_path)
 
     print("Scanning...")
-    groups, problems, total = scan(a.folder, a.onlynocover)
-    print(f"{total} MP3s found. {len(groups)} albums "
+    if a.match:
+        groups, problems, total = scan_match(a.folder)
+        print(f"{len(groups)} albums have songs that don't match their cover file.\n")
+    else:
+        groups, problems, total = scan(a.folder, a.onlynocover)
+        print(f"{total} MP3s found. {len(groups)} albums "
           + ("are in folders with no cover file.\n" if a.onlynocover else "have songs with no cover.\n"))
     for p, why in problems:
         print(f"  SKIPPED {p}: {why}")
     if not groups:
         return
-    for i, g in enumerate(groups, 1):
+    for i, g in enumerate([] if a.match else groups, 1):
         print(f"[{i}/{len(groups)}] {g['artist']} - {g['album']} ... ", end="", flush=True)
         if any(c["strong"] for c in g["candidates"]):
             print("using your own cover")

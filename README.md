@@ -25,15 +25,17 @@ py cover_fill.py "C:\path\to\Music"
 |---|---|
 | `py cover_fill.py "folder"` | Finds albums with songs that have no embedded cover, then opens the review page |
 | `py cover_fill.py --onlynocover "folder"` | Same, but only looks at folders with no `cover.*` image file, even if the songs already have art |
+| `py cover_fill.py --match "folder"` | Finds songs whose embedded art is missing or differs from the folder's `cover.*` file, and lets you choose which picture is right |
 | `py cover_fill.py --tidy "folder"` | Renames cover images (`Folder.jpg`, `AlbumArt_*.jpg` and so on) to `cover.*` and sets duplicates aside |
 | `py cover_fill.py --undo cover_fill_log_XXXX.json` | Reverses an earlier run |
 
-All subfolders are included. Run `--tidy` before the other two.
+All subfolders are included. Run `--tidy` before the others.
 
 ## What it changes
 
 - Nothing, until you click **Apply covers** or type `yes` to a tidy.
 - It adds covers only to MP3s that have none, and leaves all other tags alone.
+- `--match` is the exception: it replaces the art in songs that differ from the picture you choose. If you choose the songs' own art, it replaces the `cover` file too.
 - It saves a `cover.jpg` or `cover.png` in the album folder if there isn't one. A cover file under 300 pixels is replaced if you choose a better image.
 - Tidy moves duplicates to a `cover_fill_removed_...` folder rather than deleting them.
 
