@@ -207,6 +207,9 @@ cython_debug/
 # .vscode/
 # Temporary file for partial code execution
 tempCodeRunnerFile.py
+#Undo and Log files
+cover_fill_removed*
+cover_fill_log*
 
 # Ruff stuff:
 .ruff_cache/
