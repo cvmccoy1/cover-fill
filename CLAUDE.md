@@ -22,7 +22,7 @@ These protect the user's files. Don't weaken them without asking.
 - **Never run the script on the real music library to test a change.** Build a small sample folder in a temp directory.
 - **Nothing is written before approval:** Apply on the review page, or `yes` for `--tidy`.
 - **Never delete a user's file.** Use `set_aside()`, which moves it to `cover_fill_removed_<time>` beside the log.
-- **Every change is logged and reversible.** A new kind of change needs a log entry, handling in `undo()`, and a check that undo restores the original state.
+- **Every change is logged and reversible.** A new kind of change needs a log entry, handling in `undo()`, and a check that undo restores the original state. Log it with `Log.add()` *before* making the change, so an interrupted run can be undone; `undo()` must skip logged changes that never happened, and must still read logs from older versions.
 - **Never replace embedded art, except in `--match`.** Never change any tag other than the picture.
 - **Keep each file's ID3 version.** Load tags with `open_tags()`, which uses `translate=False`, and save with the version it returns. Plain `ID3(path).save()` converts v2.3 tags to v2.4.
 - **A folder with songs from more than one album never gets a `cover` file.**

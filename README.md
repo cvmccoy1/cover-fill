@@ -40,11 +40,13 @@ It searches by album and artist first. If that isn't conclusive, it searches by 
 - Nothing, until you click **Apply covers** or type `yes` to a tidy.
 - It adds covers only to MP3s that have none, and leaves all other tags alone.
 - `--match` is the exception: it replaces the art in songs that differ from the picture you choose. If you choose the songs' own art, it replaces the `cover` file too.
-- It saves a `cover.jpg` or `cover.png` in the album folder if there isn't one. A cover file under 300 pixels is replaced if you choose a better image.
+- It saves a `cover.jpg` or `cover.png` in the album folder if there's no `cover` image of any type. A `.jpg` or `.png` cover file under 300 pixels is replaced if you choose a better image.
 - Tidy collapses a folder only when it holds nothing but a folder of the same name. An artist folder with a self-titled album, such as `Boston\Boston`, is left alone.
 - Tidy moves duplicates to a `cover_fill_removed_...` folder rather than deleting them.
 
 Logs and removed files are written to the folder you run the command from. Undo needs both, so keep them until you're happy with the result. If you did several runs, undo the most recent first.
+
+Each change is logged just before it's made, so a run that was interrupted can still be undone. Undo leaves alone any cover file or song art that you changed after the run, and lists it. Logs from older versions of the script can't show whether a cover file was changed, so undo moves those cover files to the `cover_fill_removed_...` folder instead of deleting them.
 
 ## Limits
 

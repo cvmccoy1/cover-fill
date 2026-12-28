@@ -407,31 +407,68 @@ def front(tags):
     return next((p for p in pics if p.type == 3), pics[0] if pics else None)
 
 
-def embed(path, data, mime, replace=False):
-    """Add a front cover, or swap it if replace. Returns (changed, old frame)."""
+def embed(path, data, mime, replace=False, before_save=None):
+    """Add a front cover, or swap it if replace. Returns True if the song was changed.
+
+    before_save(old frame or None) is called just before the song is written.
+    """
     tags, major = open_tags(path)
-    old = front(tags)
+    old, desc = front(tags), ""
     if old is not None:
         if not replace:
-            return False, None
+            return False
+        # Pictures are stored by description, so reusing the old one's can't
+        # overwrite another picture in the song, such as a back cover.
+        desc = old.desc
         for key in [k for k, v in tags.items() if v is old]:
             del tags[key]
-    tags.add(APIC(encoding=0, mime=mime, type=3, desc="", data=data))
+    tags.add(APIC(encoding=0 if desc.isascii() else 1, mime=mime, type=3, desc=desc, data=data))
+    if before_save:
+        before_save(old)
     tags.save(path, v2_version=major)
-    now = front(ID3(path))
-    if now is None or now.data != data:
+    if not any(p.type == 3 and p.data == data for p in ID3(path).getall("APIC")):
         raise OSError("cover did not save")
-    return True, old
+    return True
 
 
 # ---------- apply / undo ----------
+class Log(dict):
+    """The undo log. Each change is saved here before it is made, so a run that is
+    cut short can still be undone; undo() skips changes that never happened."""
+
+    def __init__(self, path, *kinds):
+        super().__init__((k, []) for k in kinds)
+        self.path = path
+
+    def save(self):
+        """Write a new copy, then swap it in, so the log is never half written."""
+        temp = self.path.with_name(self.path.name + ".tmp")
+        temp.write_text(json.dumps(self, indent=1), encoding="utf-8")
+        for wait in (0.1, 0.3, 1, None):
+            try:
+                return os.replace(temp, self.path)
+            except PermissionError:          # a virus scanner may hold it briefly
+                if wait is None:
+                    raise
+                time.sleep(wait)
+
+    def add(self, kind, entry):
+        self[kind].append(entry)
+        self.save()
+
+
+def digest(data):
+    return hashlib.sha1(data).hexdigest()
+
+
 def apply_choices(groups, choices, state, log_path):
-    log = {"files": [], "covers": [], "moves": [], "replaced": []}
+    log = Log(log_path, "files", "covers", "moves", "replaced")
     state.update(total=len(choices), done=0, songs=0, saved=0, errors=[], finished=False)
     for gid, choice in choices.items():
         g = groups[int(gid)]
         state["current"] = g["album"]
         try:
+            log.save()                       # if the log can't be written, change nothing
             if isinstance(choice, int):
                 c = g["candidates"][choice]
                 data = c.get("data") or http_get(c["url"])
@@ -443,13 +480,13 @@ def apply_choices(groups, choices, state, log_path):
             match = "art" in g
             songs = [p for p, k in g["art"] if k is None or k != choice] if match else g["files"]
             for p in songs:
+                def record(old_art, p=p):
+                    if old_art is None:
+                        log.add("files", [str(p), digest(data)])
+                    else:
+                        log.add("replaced", save_art(p, old_art, log_path) + [digest(data)])
                 try:
-                    changed, old_art = embed(p, data, mime, replace=match)
-                    if old_art is not None:
-                        log["replaced"].append(save_art(p, old_art, log_path))
-                    elif changed:
-                        log["files"].append(str(p))
-                    state["songs"] += changed
+                    state["songs"] += embed(p, data, mime, replace=match, before_save=record)
                 except Exception as e:
                     state["errors"].append(f"{p}: {e}")
             if g["single"]:
@@ -457,16 +494,14 @@ def apply_choices(groups, choices, state, log_path):
                 old = next((c for c in g["candidates"] if "is_file" in c), None)
                 if old and data != old["data"] and (match or not old["strong"]):
                     set_aside(old["is_file"], log_path, log)
-                have = {n.lower() for n in os.listdir(g["folder"])}
-                if not have & {"cover.jpg", "cover.jpeg", "cover.png"}:
+                if not has_cover_file(os.listdir(g["folder"])):
                     out = Path(g["folder"], "cover.png" if mime == "image/png" else "cover.jpg")
+                    log.add("covers", [str(out), digest(data)])
                     out.write_bytes(data)
-                    log["covers"].append(str(out))
                     state["saved"] += 1
         except Exception as e:
             state["errors"].append(f"{g['album']}: {e}")
         state["done"] += 1
-        log_path.write_text(json.dumps(log, indent=1), encoding="utf-8")
         print(f"  [{state['done']}/{state['total']}] {g['album']}")
     state["finished"] = True
     print(f"\nDone: covers added to {state['songs']} songs, {state['saved']} cover files saved. {len(state['errors'])} errors.")
@@ -490,45 +525,73 @@ def undo(log_file):
     moves = log.get("moves", [])
     for entry in reversed(log.get("flattened", [])):
         try:
-            unflatten(*entry)
-            print("Restored nested folder:", entry[0])
+            if unflatten(*entry):
+                print("Restored nested folder:", entry[0])
         except Exception as e:
             print("  ERROR", entry[0], e)
+    # Logs from older versions hold only the path, with no digest of what was written.
     n = 0
-    for f in log["files"]:
+    for entry in log["files"]:
+        f, sha = (entry, None) if isinstance(entry, str) else entry
         try:
-            t = ID3(f, translate=False)
-            t.delall("APIC")
-            t.save(f, v2_version=t.version[1])
+            t, major = open_tags(f)
+            pics = t.getall("APIC")
+            ours = [k for k, v in t.items() if k.startswith("APIC") and sha in (None, digest(v.data))]
+            if not ours:
+                if pics:
+                    print("  LEFT ALONE, its art was changed after that run:", f)
+                continue
+            for key in ours:
+                del t[key]
+            t.save(f, v2_version=major)
             n += 1
         except Exception as e:
             print("  ERROR", f, e)
-    for f in log["covers"]:
-        Path(f).unlink(missing_ok=True)
-    for f, img, mime, kind, desc in log.get("replaced", []):
+    gone = 0
+    for entry in log["covers"]:
+        f, sha = (entry, None) if isinstance(entry, str) else entry
+        try:
+            if not Path(f).exists():
+                continue
+            if sha is None:                  # can't tell whose it is, so keep a copy
+                set_aside(f, Path(log_file).absolute(), None)
+            elif digest(Path(f).read_bytes()) == sha:
+                Path(f).unlink()
+            else:
+                print("  LEFT ALONE, this file was changed after that run:", f)
+                continue
+            gone += 1
+        except Exception as e:
+            print("  ERROR", f, e)
+    restored = 0
+    for f, img, mime, kind, desc, *sha in log.get("replaced", []):
         try:
             t, major = open_tags(f)
             now = front(t)
+            if sha:
+                same = [p for p in t.getall("APIC") if digest(p.data) == sha[0]]
+                now = next((p for p in same if p.desc == desc), same[0] if same else None)
+            old = Path(img).read_bytes()
+            if sha and now is None:
+                if not any(p.data == old for p in t.getall("APIC")):
+                    print("  LEFT ALONE, its art was changed after that run:", f)
+                continue
             for key in [k for k, v in t.items() if v is now]:
                 del t[key]
-            t.add(APIC(encoding=0 if desc.isascii() else 1, mime=mime, type=kind, desc=desc,
-                       data=Path(img).read_bytes()))
+            t.add(APIC(encoding=0 if desc.isascii() else 1, mime=mime, type=kind, desc=desc, data=old))
             t.save(f, v2_version=major)
+            restored += 1
         except Exception as e:
             print("  ERROR", f, e)
     if log.get("replaced"):
-        print(f"Restored the original art in {len(log['replaced'])} songs.")
+        print(f"Restored the original art in {restored} songs.")
     back = 0
-    for src, dst, attrs in reversed(moves):
+    for entry in reversed(moves):
         try:
-            if Path(src).exists() and not os.path.samefile(src, dst):
-                raise FileExistsError(f"{src} already exists")
-            shutil.move(dst, src)
-            set_attrs(src, attrs)
-            back += 1
+            back += move_back(*entry)
         except Exception as e:
             print("  ERROR", e)
-    print(f"Removed covers from {n} songs and {len(log['covers'])} folders. Put back {back} image files.")
+    print(f"Removed covers from {n} songs and {gone} folders. Put back {back} image files.")
 
 
 # ---------- tidy image files ----------
@@ -543,15 +606,30 @@ def set_attrs(path, attrs):
         ctypes.windll.kernel32.SetFileAttributesW(str(path), attrs)
 
 
-def move(src, dst, log):
+def move(src, dst, log, moves=None):
+    """Move a file, recording it in log["moves"], or in moves if that's given."""
     attrs = get_attrs(src)
     Path(dst).parent.mkdir(parents=True, exist_ok=True)
+    if log is not None:
+        (log["moves"] if moves is None else moves).append([str(src), str(dst), attrs])
+        log.save()
     set_attrs(src, 0x80)          # normal: visible and writable
     shutil.move(str(src), str(dst))
-    log["moves"].append([str(src), str(dst), attrs])
 
 
-def set_aside(path, log_path, log):
+def move_back(src, dst, attrs):
+    """Reverse one logged move. Returns False if it never happened."""
+    if Path(src).exists() and not Path(dst).exists():
+        set_attrs(src, attrs)
+        return False
+    if Path(src).exists() and not os.path.samefile(src, dst):
+        raise FileExistsError(f"{src} already exists")
+    shutil.move(dst, src)
+    set_attrs(src, attrs)
+    return True
+
+
+def set_aside(path, log_path, log, moves=None):
     """Move a file into the removed-files folder next to the log."""
     path = Path(path)
     base = log_path.with_name(log_path.stem.replace("_log_", "_removed_"))
@@ -559,7 +637,7 @@ def set_aside(path, log_path, log):
     k = 1
     while dst.exists():
         dst, k = dst.with_name(f"{path.stem}_{k}{path.suffix}"), k + 1
-    move(path, dst, log)
+    move(path, dst, log, moves)
 
 
 def look(path):
@@ -711,39 +789,65 @@ def flatten(outer, chain, log_path, log):
     for n in chain:
         levels.append(levels[-1] / n)
     temp = outer.with_name(f"_cover_fill_{secrets.token_hex(4)}")
-    junk = {"moves": []}
-    levels[-1].rename(temp)
+    junk = []
+    entry = [str(outer), chain, junk, str(temp), False]      # False: not finished yet
+    log.add("flattened", entry)
     try:
+        levels[-1].rename(temp)
         for level in reversed(levels[:-1]):
             for p in list(level.iterdir()):
                 if p.name.casefold() in JUNK:
-                    set_aside(p, log_path, junk)
+                    set_aside(p, log_path, log, junk)
             level.rmdir()                            # only works on an empty folder
         temp.rename(outer)
     except OSError:
-        levels[-2].mkdir(parents=True, exist_ok=True)
-        temp.rename(levels[-1])
-        for src, dst, attrs in reversed(junk["moves"]):
-            shutil.move(dst, src)
-            set_attrs(src, attrs)
+        if temp.exists():
+            levels[-2].mkdir(parents=True, exist_ok=True)
+            temp.rename(levels[-1])
+        for m in reversed(junk):
+            move_back(*m)
+        log["flattened"].remove(entry)
+        log.save()
         raise
-    log["flattened"].append([str(outer), chain, junk["moves"]])
+    entry[-1] = True
+    log.save()
 
 
-def unflatten(outer, chain, junk):
+def still_nested(outer, chain):
+    """True if each folder holds only the next one in the chain. It isn't enough for the
+    inner folder to exist: a collapsed album can contain a folder of its own name."""
+    here = Path(outer)
+    for name in chain:
+        if not is_dir(here) or [p.name for p in here.iterdir() if p.name.casefold() not in JUNK] != [name]:
+            return False
+        here = here / name
+    return is_dir(here)
+
+
+def unflatten(outer, chain, junk, temp=None, finished=True):
+    """Reverse flatten(), including one that was cut short. Returns False if there was nothing to do."""
     outer = Path(outer)
-    temp = outer.with_name(f"_cover_fill_{secrets.token_hex(4)}")
-    outer.rename(temp)
     inner = outer.joinpath(*chain)
-    inner.parent.mkdir(parents=True)
+    stopped = not finished and Path(temp).exists()   # the songs are still in the temporary folder
+    if not stopped and still_nested(outer, chain):   # never collapsed, or already restored
+        for m in reversed(junk):
+            move_back(*m)
+        return False
+    if stopped:
+        temp = Path(temp)
+    else:
+        temp = outer.with_name(f"_cover_fill_{secrets.token_hex(4)}")
+        outer.rename(temp)
+    inner.parent.mkdir(parents=True, exist_ok=stopped)
     temp.rename(inner)
-    for src, dst, attrs in reversed(junk):
-        shutil.move(dst, src)
-        set_attrs(src, attrs)
+    for m in reversed(junk):
+        move_back(*m)
+    return True
 
 
 def run_tidy(plans, folders, log_path):
-    log, errors = {"files": [], "covers": [], "moves": [], "flattened": []}, 0
+    log, errors = Log(log_path, "files", "covers", "moves", "flattened"), 0
+    log.save()                                       # if the log can't be written, change nothing
     for p in plans:
         try:
             for x in p["extra"]:
@@ -755,14 +859,12 @@ def run_tidy(plans, folders, log_path):
         except Exception as e:
             errors += 1
             print(f"  ERROR {p['folder']}: {e}")
-        log_path.write_text(json.dumps(log, indent=1), encoding="utf-8")
     for outer, chain in folders:                     # last, so the paths above stay valid
         try:
             flatten(outer, chain, log_path, log)
         except Exception as e:
             errors += 1
             print(f"  ERROR {outer}: {e}")
-        log_path.write_text(json.dumps(log, indent=1), encoding="utf-8")
     return log, errors
 
 
