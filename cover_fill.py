@@ -525,7 +525,7 @@ def apply_choices(groups, choices, state, log_path):
     print(f"\nDone: covers added to {state['songs']} songs, {state['saved']} cover files saved. {len(state['errors'])} errors.")
     for e in state["errors"]:
         print("  ERROR", e)
-    print(f"Undo log: {log_path}\nYou can close this window.")
+    print(f"Undo log: {log_path}")
 
 
 def keep_art(data, log_path):
@@ -1473,7 +1473,7 @@ def apply_combine(groups, choices, state, log_path):
     print(f"\n{state['message']} {len(state['errors'])} errors.")
     for e in state["errors"]:
         print("  ERROR", e)
-    print(f"Undo log: {log_path}\nYou can close this window.")
+    print(f"Undo log: {log_path}")
 
 
 def combine_summary(g):
@@ -1532,11 +1532,11 @@ timer=setTimeout(async()=>{let r,b;try{r=await fetch('/preview?t='+T+'&u='+encod
 if(id!==n)return;if(!r.ok){s.dataset.bad=1;show('on bad',b+' It will be ignored, and the choice above will be used.');upd();return}
 im.onload=()=>show('on','This image will be used ('+im.naturalWidth+' x '+im.naturalHeight+'). Clear the box to go back to the choice above.');
 im.src=URL.createObjectURL(b)},400)})});
-btn.onclick=async()=>{btn.disabled=true;document.removeEventListener('input',upd);
+btn.onclick=async()=>{btn.disabled=true;$('img').forEach(i=>i.loading='eager');document.removeEventListener('input',upd);
 const r=await fetch('/apply?t='+T,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(picks())});
 if(!r.ok){msg.textContent='Could not start. Check the command window.';return}
-const t=setInterval(async()=>{let s;try{s=await(await fetch('/status?t='+T)).json()}catch(e){msg.textContent='Lost contact with the script. Check the command window.';clearInterval(t);return}
-msg.textContent=s.finished?(s.message||'Done. Covers added to '+s.songs+' songs, '+s.saved+' cover files saved.')+(s.errors.length?' '+s.errors.length+' errors, listed in the command window.':''):'Working on '+(s.done+1)+' of '+s.total+': '+(s.current||'');
+const t=setInterval(async()=>{let s;try{s=await(await fetch('/status?t='+T)).json()}catch(e){msg.textContent='The script has stopped. Check the command window for the result.';clearInterval(t);return}
+msg.textContent=s.finished?(s.message||'Done. Covers added to '+s.songs+' songs, '+s.saved+' cover files saved.')+(s.errors.length?' '+s.errors.length+' errors, listed in the command window.':'')+' You can close this page.':'Working on '+(s.done+1)+' of '+s.total+': '+(s.current||'');
 if(s.finished)clearInterval(t)},500)};
 """
 
@@ -1627,7 +1627,10 @@ def make_server(groups, problems, log_path):
                 except Exception as e:
                     self.send(400, str(e), "text/plain; charset=utf-8")
             elif path == "/status":
+                done = state["finished"]
                 self.send(200, json.dumps(state))
+                if done:                     # the page has the result, so the script can end
+                    quit_after(1)
             elif m:
                 try:
                     data = groups[int(m[1])]["candidates"][int(m[2])]["data"]
@@ -1648,8 +1651,19 @@ def make_server(groups, problems, log_path):
                 state["songs"], state["saved"], state["errors"] = 0, 0, []
             joining = any("combine" in g for g in groups)
             print("\nCombining albums..." if joining else "\nApplying covers...")
-            threading.Thread(target=apply_combine if joining else apply_choices, args=(groups, choices, state, log_path)).start()
+            threading.Thread(target=work, args=(apply_combine if joining else apply_choices, choices)).start()
             self.send(200, "{}")
+
+    def quit_after(seconds):
+        t = threading.Timer(seconds, srv.shutdown)
+        t.daemon = True
+        t.start()
+
+    def work(apply, choices):
+        try:
+            apply(groups, choices, state, log_path)
+        finally:
+            quit_after(15)                   # in case the page was closed and never asks for the result
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
     return srv, f"http://127.0.0.1:{srv.server_address[1]}/?t={token}", state
@@ -1710,12 +1724,14 @@ def main():
 
     srv, url, _ = make_server(groups, problems, log_path)
     print(f"\nOpening the review page. If it doesn't open, go to:\n  {url}\n"
-          "Keep this window open until you finish. Press Ctrl+C to quit.")
+          "Keep this window open. The script ends by itself when the changes are done.\n"
+          "To quit without changing anything, press Ctrl+C.")
     webbrowser.open(url)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         print("\nStopped.")
+    srv.server_close()
 
 
 if __name__ == "__main__":

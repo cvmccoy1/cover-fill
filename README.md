@@ -32,6 +32,8 @@ py cover_fill.py "C:\path\to\Music"
 
 All subfolders are included. Run `--tidy` before the others.
 
+After you click **Apply covers** or **Combine selected**, the script ends by itself when the changes are done. To quit from the review page without changing anything, press Ctrl+C in the command window.
+
 ## How it finds covers
 
 It searches by album and artist first. If that isn't conclusive, it searches by the song titles and folder name, then compares song lists to find the album that really contains those songs. The review page shows how many songs matched. Each album also has a link to a Google Images search.
