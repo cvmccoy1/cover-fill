@@ -27,6 +27,7 @@ py cover_fill.py "C:\path\to\Music"
 | `py cover_fill.py --onlynocover "folder"` | Same, but only looks at folders with no `cover.*` image file, even if the songs already have art |
 | `py cover_fill.py --match "folder"` | Finds songs whose embedded art is missing or differs from the folder's `cover.*` file, and lets you choose which picture is right |
 | `py cover_fill.py --tidy "folder"` | Renames cover images (`Folder.jpg`, `AlbumArt_*.jpg` and so on) to `cover.*`, sets duplicates aside, and collapses `Album\Album` folders into one |
+| `py cover_fill.py --combine "folder"` | Joins the discs of multi-disc sets into single albums, after you choose each cover on the review page |
 | `py cover_fill.py --undo cover_fill_log_XXXX.json` | Reverses an earlier run |
 
 All subfolders are included. Run `--tidy` before the others.
@@ -35,11 +36,28 @@ All subfolders are included. Run `--tidy` before the others.
 
 It searches by album and artist first. If that isn't conclusive, it searches by the song titles and folder name, then compares song lists to find the album that really contains those songs. The review page shows how many songs matched. Each album also has a link to a Google Images search.
 
+## Combining multi-disc sets
+
+`--combine` finds two kinds of set:
+
+- one folder with songs from every disc, named like `1-01 Song` and `2-01 Song`
+- a folder for each disc, side by side, with names ending in `Disc 1`, `[Disc 2]`, `CD 2` and so on
+
+The review page shows each set's new album name, folder name, file names and track numbers, with the art from every disc. If the discs' art looks the same, a picture is already selected. Otherwise the set is left alone unless you pick one. Choose **Don't combine** to keep a set as it is.
+
+For each set you combine:
+
+- Songs on later discs are numbered on from the disc before, in both the file name and the track number. Folders for later discs are merged into the first one, which loses its disc label.
+- `Disc 1` and similar labels are removed from the end of the album and album artist tags, and the disc number tag is removed.
+- The picture you choose becomes the folder's `cover` file and the front cover in every song. Other cover images, and Windows files such as `Thumbs.db` in the later discs' folders, are moved to the `cover_fill_removed_...` folder.
+
+`Vol. 1` and `Volume 2` don't count as discs. A set is listed and left alone if anything is unclear: a disc is missing, songs aren't numbered or don't match their track tags, album names differ, a later disc's folder holds other files, or a folder with the combined name already exists. If a set can't be finished, the script puts it back as it was.
+
 ## What it changes
 
-- Nothing, until you click **Apply covers** or type `yes` to a tidy.
-- It adds covers only to MP3s that have none, and leaves all other tags alone.
-- `--match` is the exception: it replaces the art in songs that differ from the picture you choose. If you choose the songs' own art, it replaces the `cover` file too.
+- Nothing, until you click **Apply covers** or **Combine selected**, or type `yes` to a tidy.
+- Except with `--match` and `--combine`, it adds covers only to MP3s that have none, and leaves all other tags alone.
+- `--match` replaces the art in songs that differ from the picture you choose. If you choose the songs' own art, it replaces the `cover` file too.
 - It saves a `cover.jpg` or `cover.png` in the album folder if there's no `cover` image of any type. A `.jpg` or `.png` cover file under 300 pixels is replaced if you choose a better image.
 - Tidy collapses a folder only when it holds nothing but a folder of the same name. An artist folder with a self-titled album, such as `Boston\Boston`, is left alone.
 - Tidy moves duplicates to a `cover_fill_removed_...` folder rather than deleting them.
@@ -50,7 +68,7 @@ Each change is logged just before it's made, so a run that was interrupted can s
 
 ## Limits
 
-- MP3 only. `--tidy` also handles folders of other audio formats.
+- MP3 only, except that `--combine` also handles M4A, and `--tidy` handles folders of other audio formats.
 - A folder with songs from more than one album never gets a `cover` file.
 - Some websites refuse downloads from scripts. If a pasted image address fails, save the image as `cover.jpg` in the album's folder and run the script again.
 

@@ -10,6 +10,7 @@ py cover_fill.py --tidy "folder"           preview, then type yes
 py cover_fill.py "folder"                  search, review in browser, apply
 py cover_fill.py --onlynocover "folder"    only folders with no cover.* file
 py cover_fill.py --match "folder"          songs whose art differs from cover.*
+py cover_fill.py --combine "folder"        join multi-disc sets, review in browser
 py cover_fill.py --undo cover_fill_log_XXXX.json
 ```
 
@@ -20,10 +21,10 @@ There is no build step, linter config or test suite in the repo.
 These protect the user's files. Don't weaken them without asking.
 
 - **Never run the script on the real music library to test a change.** Build a small sample folder in a temp directory.
-- **Nothing is written before approval:** Apply on the review page, or `yes` for `--tidy`.
+- **Nothing is written before approval:** Apply (or Combine selected) on the review page, or `yes` for `--tidy`.
 - **Never delete a user's file.** Use `set_aside()`, which moves it to `cover_fill_removed_<time>` beside the log.
 - **Every change is logged and reversible.** A new kind of change needs a log entry, handling in `undo()`, and a check that undo restores the original state. Log it with `Log.add()` *before* making the change, so an interrupted run can be undone; `undo()` must skip logged changes that never happened, and must still read logs from older versions.
-- **Never replace embedded art, except in `--match`.** Never change any tag other than the picture.
+- **Never replace embedded art, except in `--match` and `--combine`.** Never change any tag other than the picture, except that `--combine` changes album, album artist, track and disc numbers.
 - **Keep each file's ID3 version.** Load tags with `open_tags()`, which uses `translate=False`, and save with the version it returns. Plain `ID3(path).save()` converts v2.3 tags to v2.4.
 - **A folder with songs from more than one album never gets a `cover` file.**
 - **When unsure, don't guess.** Leave the item alone and list it, or show it unselected on the review page.
@@ -40,9 +41,10 @@ One file, in the order of its section comments:
 | apply / undo | `apply_choices()` runs in a thread and writes the log. `undo()` reverses a log |
 | tidy | `plan_tidy()` and `plan_folders()` only plan. `run_tidy()` makes the changes |
 | compare | `scan_match()` compares song art with the folder's `cover.*` |
+| combine | `scan_combine()` and `plan_set()` only plan, raising `Unclear` for a set to leave alone. `combine_set()` makes the changes as an ordered list of logged `steps`, and `undo_steps()` reverses them, also when a set fails partway. `Song` handles MP3 and M4A tags alike |
 | review page | `page()` builds the HTML. `make_server()` serves it on `127.0.0.1` with a random token |
 
-Each album is a "group" dict: `folder`, `files` (songs to change), `count`, `album`, `artist`, `candidates`, `single` (one album in the folder), `errors`. `--match` groups also have `art` and `need`; the presence of `art` is what marks a group as a match group.
+Each album is a "group" dict: `folder`, `files` (songs to change), `count`, `album`, `artist`, `candidates`, `single` (one album in the folder), `errors`. `--match` groups also have `art` and `need`; the presence of `art` is what marks a group as a match group. `--combine` groups have `combine` instead, holding the plan.
 
 Each candidate has `album`, `artist`, `source` and `strong`, plus either `data` (image bytes from the user's files) or `url` and `thumb` (online). `strong` means preselected on the page.
 
@@ -67,7 +69,7 @@ Make short MP3s with `ffmpeg -f lavfi -i sine=d=1`, tag them with mutagen, and r
 
 ## Known limits
 
-- MP3 only for embedding. `--tidy` also handles folders of other audio formats.
+- MP3 only for embedding, except that `--combine` also handles M4A. `--tidy` also handles folders of other audio formats.
 - The song-title search is slow and, in real use, did not noticeably improve results. The cause hasn't been diagnosed. Look at real failing albums before changing it further.
 
 ## Conventions

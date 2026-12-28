@@ -7,11 +7,13 @@
     py cover_fill.py "C:\\path\\to\\Music"          search, review in browser, apply
     py cover_fill.py --onlynocover "C:\\path\\to\\Music"   same, but only folders with no cover.* file
     py cover_fill.py --match "C:\\path\\to\\Music"  find songs whose art differs from the cover.* file
+    py cover_fill.py --combine "C:\\path\\to\\Music"  join multi-disc sets into single albums
     py cover_fill.py --undo cover_fill_log_XXXX.json  reverse a run
 
 Neither step changes anything until you approve it.
 Only MP3s with NO embedded cover are changed, except by --match, which can
-replace art you tell it to. No other tags are ever changed.
+replace art you tell it to, and --combine, which also renumbers songs and
+changes their album tags. No other tags are ever changed.
 cover.jpg/.png is also saved in the album folder if there isn't one already.
 Covers come from the public Deezer and iTunes search services; the only thing
 sent to them is artist, album, folder and song names.
@@ -39,9 +41,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 try:
-    from mutagen.id3 import APIC, ID3, ID3NoHeaderError
+    from mutagen.id3 import APIC, ID3, Frames, ID3NoHeaderError
     from mutagen import File as AudioFile
     from mutagen.mp3 import MP3
+    from mutagen.mp4 import MP4, MP4Cover
     from PIL import Image
 except ImportError as e:
     sys.exit(f"A library is missing ({e.name}). Run:  py -m pip install mutagen pillow")
@@ -432,6 +435,27 @@ def embed(path, data, mime, replace=False, before_save=None):
 
 
 # ---------- apply / undo ----------
+def retry(action, *args):
+    """Windows can refuse for a moment while a virus scanner or indexer has the file or folder open."""
+    for wait in (0.1, 0.3, 1, 2, None):
+        try:
+            return action(*args)
+        except PermissionError:
+            if wait is None:
+                raise
+            time.sleep(wait)
+
+
+def relocate(src, dst):
+    """Move a file, copying only if it's going to another drive. Never overwrites on Windows."""
+    try:
+        retry(os.rename, src, dst)
+    except (PermissionError, FileExistsError, FileNotFoundError):
+        raise
+    except OSError:
+        shutil.move(str(src), str(dst))
+
+
 class Log(dict):
     """The undo log. Each change is saved here before it is made, so a run that is
     cut short can still be undone; undo() skips changes that never happened."""
@@ -444,13 +468,7 @@ class Log(dict):
         """Write a new copy, then swap it in, so the log is never half written."""
         temp = self.path.with_name(self.path.name + ".tmp")
         temp.write_text(json.dumps(self, indent=1), encoding="utf-8")
-        for wait in (0.1, 0.3, 1, None):
-            try:
-                return os.replace(temp, self.path)
-            except PermissionError:          # a virus scanner may hold it briefly
-                if wait is None:
-                    raise
-                time.sleep(wait)
+        retry(os.replace, temp, self.path)
 
     def add(self, kind, entry):
         self[kind].append(entry)
@@ -510,18 +528,25 @@ def apply_choices(groups, choices, state, log_path):
     print(f"Undo log: {log_path}\nYou can close this window.")
 
 
-def save_art(song, frame, log_path):
-    """Keep replaced art so --undo can restore it."""
+def keep_art(data, log_path):
+    """Keep replaced art so --undo can restore it. Returns the file it's in."""
     base = log_path.with_name(log_path.stem.replace("_log_", "_removed_")) / "song art"
     base.mkdir(parents=True, exist_ok=True)
-    out = base / (hashlib.sha1(frame.data).hexdigest()[:16] + ".img")
+    out = base / (digest(data)[:16] + ".img")
     if not out.exists():
-        out.write_bytes(frame.data)
-    return [str(song), str(out), frame.mime, int(frame.type), frame.desc]
+        out.write_bytes(data)
+    return str(out)
+
+
+def save_art(song, frame, log_path):
+    return [str(song), keep_art(frame.data, log_path), frame.mime, int(frame.type), frame.desc]
 
 
 def undo(log_file):
     log = json.loads(Path(log_file).read_text(encoding="utf-8"))
+    if "steps" in log:                       # from --combine
+        errors = undo_steps(log["steps"])
+        return print(f"Put the separate discs back, with {errors} errors.")
     moves = log.get("moves", [])
     for entry in reversed(log.get("flattened", [])):
         try:
@@ -614,7 +639,7 @@ def move(src, dst, log, moves=None):
         (log["moves"] if moves is None else moves).append([str(src), str(dst), attrs])
         log.save()
     set_attrs(src, 0x80)          # normal: visible and writable
-    shutil.move(str(src), str(dst))
+    relocate(src, dst)
 
 
 def move_back(src, dst, attrs):
@@ -624,20 +649,25 @@ def move_back(src, dst, attrs):
         return False
     if Path(src).exists() and not os.path.samefile(src, dst):
         raise FileExistsError(f"{src} already exists")
-    shutil.move(dst, src)
+    relocate(dst, src)
     set_attrs(src, attrs)
     return True
 
 
-def set_aside(path, log_path, log, moves=None):
-    """Move a file into the removed-files folder next to the log."""
+def aside_path(path, log_path):
+    """A free name for a file in the removed-files folder next to the log."""
     path = Path(path)
     base = log_path.with_name(log_path.stem.replace("_log_", "_removed_"))
     dst = base / path.parent.relative_to(path.anchor) / path.name
     k = 1
     while dst.exists():
         dst, k = dst.with_name(f"{path.stem}_{k}{path.suffix}"), k + 1
-    move(path, dst, log, moves)
+    return dst
+
+
+def set_aside(path, log_path, log, moves=None):
+    """Move a file into the removed-files folder next to the log."""
+    move(path, aside_path(path, log_path), log, moves)
 
 
 def look(path):
@@ -793,17 +823,17 @@ def flatten(outer, chain, log_path, log):
     entry = [str(outer), chain, junk, str(temp), False]      # False: not finished yet
     log.add("flattened", entry)
     try:
-        levels[-1].rename(temp)
+        retry(levels[-1].rename, temp)
         for level in reversed(levels[:-1]):
             for p in list(level.iterdir()):
                 if p.name.casefold() in JUNK:
                     set_aside(p, log_path, log, junk)
-            level.rmdir()                            # only works on an empty folder
-        temp.rename(outer)
+            retry(level.rmdir)                            # only works on an empty folder
+        retry(temp.rename, outer)
     except OSError:
         if temp.exists():
             levels[-2].mkdir(parents=True, exist_ok=True)
-            temp.rename(levels[-1])
+            retry(temp.rename, levels[-1])
         for m in reversed(junk):
             move_back(*m)
         log["flattened"].remove(entry)
@@ -837,9 +867,16 @@ def unflatten(outer, chain, junk, temp=None, finished=True):
         temp = Path(temp)
     else:
         temp = outer.with_name(f"_cover_fill_{secrets.token_hex(4)}")
-        outer.rename(temp)
+        retry(outer.rename, temp)
     inner.parent.mkdir(parents=True, exist_ok=stopped)
-    temp.rename(inner)
+    try:
+        retry(temp.rename, inner)
+    except OSError:                                  # don't leave the songs in the temporary folder
+        if not stopped:
+            for i in range(len(chain) - 1, -1, -1):
+                retry(outer.joinpath(*chain[:i]).rmdir)
+            retry(temp.rename, outer)
+        raise
     for m in reversed(junk):
         move_back(*m)
     return True
@@ -978,6 +1015,478 @@ def scan_match(root):
     return groups, notes, checked
 
 
+# ---------- combine multi-disc sets ----------
+DISC = re.compile(r"[\s,:;-]*[\(\[]?\s*\b(?:disc|disk|cd)\s*#?\s*(\d{1,2})(?:\s*of\s*\d+)?\s*[\)\]]?\s*$", re.I)
+DISC_SONG = re.compile(r"(\d{1,2})-(\d{1,3})(?!\d)")      # "2-01 Mass"
+NUMBERED = re.compile(r"(\d{1,3})(?!\d)")                 # "01 Mass"
+
+
+class Unclear(Exception):
+    """This set can't be combined safely; the message says why."""
+
+
+def split_disc(name):
+    """"Album [Disc 2]" gives ("Album", 2); a name with no disc label gives (name, None)."""
+    m = DISC.search(name or "")
+    return (name[:m.start()].strip(), int(m[1])) if m else (name or "", None)
+
+
+class Song:
+    """The tags --combine changes, handled the same way for MP3 and M4A."""
+    KEYS = {"album": ("TALB", "\xa9alb"), "albumartist": ("TPE2", "aART"),
+            "track": ("TRCK", "trkn"), "disc": ("TPOS", "disk")}
+
+    def __init__(self, path):
+        self.path, self.mp3 = Path(path), Path(path).suffix.lower() == ".mp3"
+        if self.mp3:
+            MP3(path)                        # raises if it isn't really an MP3
+            self.tags, self.major = open_tags(path)
+        else:
+            self.file = MP4(path)
+            if self.file.tags is None:
+                self.file.add_tags()
+            self.tags = self.file.tags
+
+    def get(self, name):
+        """The tag in a form that can go in the log, or None. MP3: [encoding, [texts]]."""
+        key = self.KEYS[name][not self.mp3]
+        if key not in self.tags:
+            return None
+        if self.mp3:
+            return [int(self.tags[key].encoding), [str(x) for x in self.tags[key].text]]
+        return [list(x) if isinstance(x, tuple) else x for x in self.tags[key]]
+
+    def put(self, name, value):
+        key = self.KEYS[name][not self.mp3]
+        if key in self.tags:
+            del self.tags[key]
+        if value is not None and self.mp3:
+            self.tags.add(Frames[key](encoding=value[0], text=value[1]))
+        elif value is not None:
+            self.tags[key] = [tuple(x) if isinstance(x, list) else x for x in value]
+
+    def same(self, a, b):
+        """Compare two values from get(), ignoring how an MP3 encodes the text."""
+        return (a and a[1]) == (b and b[1]) if self.mp3 else a == b
+
+    def text(self, name):
+        v = self.get(name)
+        v = v[1] if v and self.mp3 else v
+        return str(v[0]).strip() if v else ""
+
+    def as_text(self, name, words):
+        """words in the form get() returns, keeping the tag's encoding if it can hold them."""
+        if not self.mp3:
+            return [words]
+        enc = (self.get(name) or [1])[0]
+        return [1 if enc == 0 and any(ord(c) > 255 for c in words) else enc, [words]]
+
+    def number(self, name):
+        """(number, total) from the track or disc tag; 0 where there is none."""
+        v = self.get(name)
+        if not v:
+            return 0, 0
+        if not self.mp3:
+            return tuple(v[0])
+        m = re.fullmatch(r"\s*(\d+)\s*(?:/\s*(\d*)\s*)?", v[1][0] if v[1] else "")
+        if not m:
+            raise Unclear(f"{self.path.name} has a {name} number that isn't a number")
+        return int(m[1]), int(m[2] or 0)
+
+    def new_track(self, n, last):
+        """The track tag for song n, with the total updated only if there is one."""
+        old, total = self.number("track")
+        if old == n and total in (0, last):
+            return self.get("track")
+        if not self.mp3:
+            return [[n, last if total else 0]]
+        digits = len(self.get("track")[1][0].split("/")[0].strip()) if old else 1
+        return self.as_text("track", f"{n:0{digits}}" + (f"/{last}" if total else ""))
+
+    def pictures(self):
+        return self.tags.getall("APIC") if self.mp3 else list(self.tags.get("covr", []))
+
+    def art(self, sha=None):
+        """The front cover, or the picture with this digest, as (data, mime, type, description)."""
+        pics = self.pictures()
+        if sha:
+            pics = [p for p in pics if digest(self.data(p)) == sha]
+        elif self.mp3 and pics:
+            pics = [front(self.tags)]
+        if not pics:
+            return None
+        p = pics[0]
+        return (p.data, p.mime, int(p.type), p.desc) if self.mp3 else (bytes(p), "", int(p.imageformat), "")
+
+    def data(self, picture):
+        return picture.data if self.mp3 else bytes(picture)
+
+    def put_art(self, new, sha=None):
+        """Swap the front cover, or the picture with this digest, for new. None removes it."""
+        now = self.art(sha)
+        pics = self.pictures()
+        at = next((i for i, p in enumerate(pics) if now and self.data(p) == now[0]
+                   and (not self.mp3 or p.desc == now[3])), None)
+        if self.mp3:
+            for key in [k for k, v in self.tags.items() if at is not None and v is pics[at]]:
+                del self.tags[key]
+            if new:
+                data, mime, kind, desc = new
+                self.tags.add(APIC(encoding=0 if desc.isascii() else 1, mime=mime, type=kind, desc=desc, data=data))
+            return
+        pics[slice(0, 0) if at is None else slice(at, at + 1)] = [MP4Cover(new[0], new[2])] if new else []
+        if pics:
+            self.tags["covr"] = pics
+        elif "covr" in self.tags:
+            del self.tags["covr"]
+
+    def front_like(self, data):
+        """data as a front cover for this song, ready for put_art()."""
+        mime, now = image_mime(data), self.art()
+        if self.mp3:                         # same description, so no other picture is overwritten
+            return data, mime, 3, now[3] if now else ""
+        return data, "", int(MP4Cover.FORMAT_PNG if mime == "image/png" else MP4Cover.FORMAT_JPEG), ""
+
+    def save(self):
+        self.tags.save(self.path, v2_version=self.major) if self.mp3 else self.file.save()
+
+
+def numbered_songs(names, disc):
+    """[(name, song number, rest of the name)] for one disc; names are "2-01 x" or "01 x"."""
+    both = [DISC_SONG.match(n) for n in names]
+    if all(m and int(m[1]) == disc for m in both):
+        out = [(n, int(m[2]), n[m.end():], True) for n, m in zip(names, both)]
+    else:
+        plain = [NUMBERED.match(n) for n in names]
+        bad = [n for n, m in zip(names, plain) if not m]
+        if bad:
+            raise Unclear(f"no song number at the start of {bad[0]}")
+        out = [(n, int(m[1]), n[m.end():], False) for n, m in zip(names, plain)]
+    twice = [k for k, c in Counter(x[1] for x in out).items() if c > 1]
+    if twice or any(x[1] < 1 for x in out):
+        raise Unclear(f"disc {disc} has " + (f"more than one song number {twice[0]}" if twice else "a song number 0"))
+    return sorted(out, key=lambda x: x[1])
+
+
+def is_song(name):
+    return Path(name).suffix.lower() in AUDIO and not name.startswith("._")
+
+
+def is_cover_image(name):
+    return Path(name).suffix.lower() in IMAGES and COVER_NAME.fullmatch(Path(name).stem) is not None
+
+
+def plan_set(discs, target):
+    """Work out one set. discs: {number: (folder, song file names)}. Returns a group for the review page."""
+    want = list(range(1, max(discs) + 1))
+    if sorted(discs) != want or len(discs) < 2:
+        have = ", ".join(map(str, sorted(discs)))
+        raise Unclear(f"only disc {have} of this set is here" if len(discs) == 1 else
+                      f"a disc seems to be missing; found discs {have}")
+    home = Path(discs[1][0])
+    folders = list(dict.fromkeys(Path(discs[n][0]) for n in want))
+    songs, last = [], 0
+    for n in want:
+        folder, names = discs[n]
+        rows = numbered_songs(names, n)
+        if n > 1 and rows[0][1] == last + 1:
+            raise Unclear(f"disc {n} already seems to be numbered on from disc {n - 1}")
+        for name, k, rest, prefixed in rows:
+            songs.append({"path": Path(folder, name), "disc": n, "old": k, "track": last + k,
+                          "rest": rest, "keep": n == 1 and not prefixed})
+        last += rows[-1][1]
+    for folder in folders[1:]:
+        other = [n for n in sorted(os.listdir(folder))
+                 if not is_song(n) and not is_cover_image(n) and n.casefold() not in JUNK]
+        if other:
+            raise Unclear(f"{folder.name} also holds other items: {', '.join(other[:3])}")
+    if target != home and target.exists():
+        raise Unclear(f"there is already a folder named {target.name}")
+    albums, pics, seen, artist = [], {}, {}, ""
+
+    def add_pic(data, disc, what):
+        """Group identical pictures, even if their files differ, as iTunes art does from song to song."""
+        sha = digest(data)
+        if sha not in seen:
+            try:
+                im = Image.open(io.BytesIO(data)).convert("RGB")
+                seen[sha] = f"{im.size} {digest(im.tobytes())}"
+            except Exception:
+                seen[sha] = sha
+        pics.setdefault(seen[sha], (data, defaultdict(Counter)))[1][disc][what] += 1
+
+    for folder in folders:
+        for n in sorted(os.listdir(folder)):
+            if is_cover_image(n):
+                try:
+                    data = Path(folder, n).read_bytes()
+                    look(io.BytesIO(data))
+                except Exception as e:
+                    raise Unclear(f"can't read {n} in {folder.name} ({type(e).__name__})")
+                add_pic(data, 0 if len(folders) == 1 else next(d for d in want if Path(discs[d][0]) == folder), n)
+    for s in songs:
+        p = s["path"]
+        if p.suffix.lower() not in (".mp3", ".m4a"):
+            raise Unclear(f"{p.name} isn't an MP3 or M4A, so its tags can't be changed")
+        try:
+            song = Song(p)
+        except Exception as e:
+            raise Unclear(f"can't read {p.name} ({type(e).__name__})")
+        track, total = song.number("track")
+        if track and track != s["old"]:
+            raise Unclear(f"{p.name} has track number {track} in its tags")
+        if song.number("disc")[1] > len(discs):
+            raise Unclear(f"the tags say this set has {song.number('disc')[1]} discs, but {len(discs)} are here")
+        s["album"], label = split_disc(song.text("album"))
+        if label not in (None, s["disc"]):
+            raise Unclear(f"{p.name} is tagged as disc {label} but looks like disc {s['disc']}")
+        s["old_album"] = song.text("album")
+        albums.append(s["album"])
+        artist = artist or split_disc(song.text("albumartist"))[0]
+        width = max(2, len(str(last)))
+        s["name"] = p.name if s["keep"] and width == 2 else f"{s['track']:0{width}}{s['rest']}"
+        if song.art():
+            add_pic(song.art()[0], s["disc"], "songs")
+    if len({norm(a) for a in albums if a}) > 1:
+        raise Unclear("the songs have different album names: " + ", ".join(sorted({a for a in albums if a})[:3]))
+    album = next((a for a in albums if a), "") or target.name
+    names = Counter(s["name"].casefold() for s in songs)
+    taken = {n.casefold() for n in os.listdir(home)}
+    for s in songs:
+        own = s["path"].parent == home and s["path"].name.casefold() == s["name"].casefold()
+        if names[s["name"].casefold()] > 1 or (s["name"].casefold() in taken and not own):
+            raise Unclear(f"{s['name']} would be used twice")
+
+    cands, looks = [], []
+    for data, where in pics.values():
+        try:
+            c = local(usable(data), "; ".join(
+                (f"Disc {d}: " if d else "") + ", ".join(f"{k} song{'' if k == 1 else 's'}" if w == "songs" else w
+                                                          for w, k in what.items()) for d, what in sorted(where.items())))
+            looks.append(look(io.BytesIO(c["data"])))
+        except Exception:
+            continue                             # damaged art inside a song
+        c["strong"] = False
+        cands.append(c)
+    if cands and all(same_picture(looks[0], x) for x in looks[1:]):
+        max(zip(cands, looks), key=lambda x: x[1]["size"][0] * x[1]["size"][1])[0]["strong"] = True
+    return {"folder": str(home), "files": [], "count": len(songs), "album": album, "artist": artist,
+            "candidates": cands, "single": True, "errors": [],
+            "combine": {"songs": songs, "folders": folders, "target": target, "last": last}}
+
+
+def scan_combine(root):
+    """Return (sets that can be combined, notes about ones that can't)."""
+    groups, notes, sets = [], [], defaultdict(list)
+
+    def attempt(where, discs, target):
+        try:
+            groups.append(plan_set(discs, target))
+            print(f"  Found: {groups[-1]['album']}")
+        except (Unclear, OSError) as e:
+            notes.append((str(where), str(e)))
+
+    for folder, dirs, names in os.walk(root):
+        dirs.sort()
+        here = Path(folder)
+        songs = [n for n in sorted(names) if is_song(n)]
+        if not songs:
+            continue
+        by_disc = defaultdict(list)
+        for n in songs:
+            m = DISC_SONG.match(n)
+            by_disc[int(m[1]) if m else None].append(n)
+        base, disc = split_disc(here.name)
+        if len(set(by_disc) - {None}) > 1:       # both discs in one folder: 1-01, 2-01
+            if None in by_disc:
+                notes.append((folder, f"some songs are numbered like 1-01, but not {by_disc[None][0]}"))
+            else:
+                attempt(here, {d: (here, n) for d, n in by_disc.items()}, here)
+        elif disc is not None:                   # a folder for each disc
+            if same_name(here.parent.name, here.name):
+                notes.append((folder, "this disc is inside a second folder of the same name; run --tidy first"))
+            elif not norm(base):
+                notes.append((folder, "the folder is named only by its disc number, so it's left alone"))
+            else:
+                sets[here.parent, norm(base)].append((disc, here, songs))
+    for (parent, _), found in sets.items():
+        discs = {d: (f, n) for d, f, n in sorted(found, key=lambda x: x[0])}
+        first = min(found, key=lambda x: x[0])[1]
+        if len(discs) < len(found):
+            notes.append((str(first), "more than one folder has the same disc number"))
+        else:
+            attempt(first, discs, parent / split_disc(first.name)[0].rstrip(". "))
+    return groups, notes
+
+
+def combine_set(g, data, log_path, log):
+    """Make the changes for one set. Every step is logged first, in order."""
+    plan = g["combine"]
+    home, target = plan["folders"][0], plan["target"]
+
+    def shift(src, dst):
+        if Path(dst).exists():
+            raise FileExistsError(f"{dst} already exists")
+        log.add("steps", ["move", str(src), str(dst), get_attrs(src)])
+        move(src, dst, None)
+
+    for s in plan["songs"]:
+        song = Song(s["path"])
+        who, label = split_disc(song.text("albumartist"))
+        wanted = {"album": song.get("album") if song.text("album") == g["album"] else song.as_text("album", g["album"]),
+                  "track": song.new_track(s["track"], plan["last"]), "disc": None,
+                  "albumartist": song.as_text("albumartist", who) if label and who else song.get("albumartist")}
+        tags = {k: [song.get(k), v] for k, v in wanted.items() if song.get(k) != v}
+        art, old = None, song.art()
+        if data and (old is None or old[0] != data):
+            art = [old and [keep_art(old[0], log_path), *old[1:]], digest(data)]
+            song.put_art(song.front_like(data))
+        if not tags and not art:
+            continue
+        for k, (_, new) in tags.items():
+            song.put(k, new)
+        log.add("steps", ["tags", str(s["path"]), tags, art])
+        song.save()
+        now = Song(s["path"])
+        if not all(now.same(now.get(k), new) for k, (_, new) in tags.items()) or (art and not now.art(art[1])):
+            raise OSError(f"the changes to {s['path'].name} did not save")
+    kept = False
+    for folder in plan["folders"]:
+        for n in sorted(os.listdir(folder)):
+            p = Path(folder, n)
+            if data and is_cover_image(n):
+                if folder == home and not kept and has_cover_file([n]) and p.read_bytes() == data:
+                    kept = True
+                else:
+                    shift(p, aside_path(p, log_path))
+            elif folder != home and n.casefold() in JUNK:
+                shift(p, aside_path(p, log_path))
+    for s in plan["songs"]:
+        if s["path"] != home / s["name"]:
+            shift(s["path"], home / s["name"])
+    if data and not kept:
+        out = home / ("cover.png" if image_mime(data) == "image/png" else "cover.jpg")
+        log.add("steps", ["cover", str(out), digest(data)])
+        out.write_bytes(data)
+    for folder in plan["folders"][1:]:
+        attrs = get_attrs(folder)
+        log.add("steps", ["rmdir", str(folder), attrs])
+        set_attrs(folder, 0x80)                      # Windows won't remove a read-only folder
+        retry(folder.rmdir)                               # only works on an empty folder
+    if target != home:
+        if target.exists():
+            raise FileExistsError(f"{target} already exists")
+        log.add("steps", ["rename", str(home), str(target)])
+        retry(home.rename, target)
+
+
+def undo_steps(steps):
+    """Reverse --combine steps, last first, skipping any that never happened. Returns the error count."""
+    errors = 0
+    for kind, path, *rest in reversed(steps):
+        try:
+            if kind == "rename":
+                if Path(rest[0]).exists():
+                    if Path(path).exists():
+                        raise FileExistsError(f"{path} already exists")
+                    retry(Path(rest[0]).rename, path)
+            elif kind == "rmdir":
+                Path(path).mkdir(exist_ok=True)
+                set_attrs(path, (rest[0] or 0) & 0x27)       # read-only, hidden, system, archive
+            elif kind == "cover":
+                if Path(path).exists():
+                    if digest(Path(path).read_bytes()) == rest[0]:
+                        Path(path).unlink()
+                    else:
+                        print("  LEFT ALONE, not the file that run saved:", path)
+            elif kind == "move":
+                move_back(path, *rest)
+            elif kind == "tags":
+                undo_tags(path, *rest)
+        except Exception as e:
+            errors += 1
+            print("  ERROR", path, e)
+    return errors
+
+
+def undo_tags(path, tags, art):
+    song, touched, changed = Song(path), False, False
+    for name, (old, new) in tags.items():
+        now = song.get(name)
+        if song.same(now, new):
+            song.put(name, old)
+            touched = True
+        elif not song.same(now, old):
+            changed = True
+    if art:
+        old, sha = art
+        data = Path(old[0]).read_bytes() if old else None
+        if song.art(sha):
+            song.put_art(old and (data, *old[1:]), sha)
+            touched = True
+        elif (song.art() or [None])[0] != data:
+            changed = True
+    if touched:
+        song.save()
+    if changed:
+        print("  LEFT ALONE, some tags were changed after that run:", path)
+
+
+def apply_combine(groups, choices, state, log_path):
+    log = Log(log_path, "files", "covers", "moves", "steps")
+    state.update(total=len(choices), done=0, songs=0, saved=0, errors=[], finished=False)
+    for gid, choice in choices.items():
+        g, start = groups[int(gid)], len(log["steps"])
+        state["current"] = g["album"]
+        try:
+            log.save()                       # if the log can't be written, change nothing
+            if isinstance(choice, int):      # -1: combine without a cover
+                data = g["candidates"][choice]["data"] if choice >= 0 else None
+            else:
+                data = fetch_pasted(choice)
+            combine_set(g, data, log_path, log)
+            state["songs"] += g["count"]
+            state["saved"] += 1
+        except Exception as e:               # never leave a set half combined
+            bad = undo_steps(log["steps"][start:])
+            if not bad:
+                del log["steps"][start:]
+            state["errors"].append(f"{g['album']}: {e}. " + (
+                "Some changes couldn't be put back; run --undo with the log below." if bad else "It was put back as it was."))
+            try:
+                log.save()
+            except OSError:
+                pass                         # the log on disk still lists the steps, which undo will skip
+        state["done"] += 1
+        print(f"  [{state['done']}/{state['total']}] {g['album']}")
+    state["message"] = f"Done. {state['saved']} albums combined, {state['songs']} songs."
+    state["finished"] = True
+    print(f"\n{state['message']} {len(state['errors'])} errors.")
+    for e in state["errors"]:
+        print("  ERROR", e)
+    print(f"Undo log: {log_path}\nYou can close this window.")
+
+
+def combine_summary(g):
+    """HTML describing what will happen to one set."""
+    e = lambda s: html.escape(str(s), quote=True)
+    plan, by_disc = g["combine"], defaultdict(list)
+    for s in plan["songs"]:
+        by_disc[s["disc"]].append(s)
+    old = list(dict.fromkeys(s["old_album"] or "(none)" for s in plan["songs"]))
+    lines = [f"<b>Album name:</b> {e(' + '.join(old))} &rarr; {e(g['album'])}"]
+    names = " + ".join(f.name for f in plan["folders"])
+    lines.append("<b>Folder:</b> keeps its name" if plan["target"] == plan["folders"][0] else
+                 f"<b>Folder:</b> {e(names)} &rarr; {e(plan['target'].name)}")
+    for d, songs in by_disc.items():
+        a, b = songs[0], songs[-1]
+        lines.append(f"<b>Disc {d}:</b> songs {a['old']}&ndash;{b['old']} " + (
+            f"become {a['track']}&ndash;{b['track']}" if a["old"] != a["track"] else "keep their numbers"))
+    rows = "".join(f"<tr><td>{e(s['path'].name)}<td>{e(s['name'])}<td>{s['track']}" for s in plan["songs"])
+    return ("".join(f"<p>{x}</p>" for x in lines) + "<details><summary>Show every song</summary><table>"
+            f"<tr><th>File now<th>New file name<th>Track{rows}</table></details>")
+
+
 # ---------- review page ----------
 CSS = """
 :root{color-scheme:light dark}*{box-sizing:border-box}
@@ -996,6 +1505,8 @@ input[type=url]{width:min(460px,100%);padding:7px;margin-top:8px;font:inherit;fo
 .pv.on{display:flex}.pv.bad{border-color:#b35c00;background:none}.pv img{width:134px;height:134px;object-fit:contain;background:#8883;border-radius:4px}
 .pv.bad img,.pv.wait img{display:none}section.pasted label.c:has(:checked){border-color:transparent;background:none}
 footer{position:fixed;inset:auto 0 0 0;background:Canvas;border-top:1px solid #8886;padding:14px 20px;display:flex;gap:18px;align-items:center;justify-content:center}
+.whole label.c img{object-fit:contain}
+details{margin-top:8px;font-size:14px}summary{cursor:pointer}td,th{text-align:left;padding:2px 18px 2px 0;overflow-wrap:anywhere}
 button{font:inherit;font-weight:600;padding:10px 22px;border:0;border-radius:6px;background:#1a73d9;color:#fff;cursor:pointer}button:disabled{opacity:.5}
 """
 JS = """
@@ -1016,7 +1527,7 @@ btn.onclick=async()=>{btn.disabled=true;document.removeEventListener('input',upd
 const r=await fetch('/apply?t='+T,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(picks())});
 if(!r.ok){msg.textContent='Could not start. Check the command window.';return}
 const t=setInterval(async()=>{let s;try{s=await(await fetch('/status?t='+T)).json()}catch(e){msg.textContent='Lost contact with the script. Check the command window.';clearInterval(t);return}
-msg.textContent=s.finished?'Done. Covers added to '+s.songs+' songs, '+s.saved+' cover files saved.'+(s.errors.length?' '+s.errors.length+' errors, listed in the command window.':''):'Working on '+(s.done+1)+' of '+s.total+': '+(s.current||'');
+msg.textContent=s.finished?(s.message||'Done. Covers added to '+s.songs+' songs, '+s.saved+' cover files saved.')+(s.errors.length?' '+s.errors.length+' errors, listed in the command window.':''):'Working on '+(s.done+1)+' of '+s.total+': '+(s.current||'');
 if(s.finished)clearInterval(t)},500)};
 """
 
@@ -1027,8 +1538,8 @@ def page(groups, problems, token):
     out = []
     for i in order:
         g = groups[i]
-        match = "art" in g
-        need = e(g["need"]) if match else (f'{len(g["files"])} of {g["count"]} songs need a cover' if g["files"]
+        match, combine = "art" in g, "combine" in g
+        need = f'{g["count"]} songs on {max(s["disc"] for s in g["combine"]["songs"])} discs' if combine else e(g["need"]) if match else (f'{len(g["files"])} of {g["count"]} songs need a cover' if g["files"]
                 else "Songs already have covers; the folder needs a cover file")
         strong = next((k for k, c in enumerate(g["candidates"]) if c["strong"]), None)
         cards = []
@@ -1037,28 +1548,40 @@ def page(groups, problems, token):
             cards.append(f'<label class=c><input type=radio name=g{i} value={k}{" checked" if k == strong else ""}>'
                          f'<img loading=lazy referrerpolicy=no-referrer src="{e(src)}" alt=""><b>{e(c["album"])}</b><br>'
                          f'{e(c["artist"])}<br><span class=dim>{e(c["source"])}</span></label>')
+        if combine and not cards:
+            cards.append(f'<label class=c><input type=radio name=g{i} value=-1>'
+                         '<span class=none>No cover</span>Combine without a cover</label>')
         cards.append(f'<label class=c><input type=radio name=g{i} value=""{" checked" if strong is None else ""}>'
-                     + ('<span class=none>No change</span>Leave as is</label>' if match
+                     + ("<span class=none>No change</span>Don't combine</label>" if combine else "")
+                     + ('' if combine else '<span class=none>No change</span>Leave as is</label>' if match
                         else '<span class=none>No cover</span>Skip this album</label>'))
         note = "" if strong is not None else (
+            '<p class=flag>There is more than one picture for this set. Pick the cover to use, or it will not be combined.</p>'
+            if combine and g["candidates"] else
+            '<p class=flag>These songs have no art. This set will not be combined unless you choose to.</p>' if combine else
             '<p class=flag>Most songs disagree with the cover file. Pick the right picture.</p>' if match else
             '<p class=flag>Not sure about this one. Pick a cover or paste one.</p>' if g["candidates"]
             else '<p class=flag>Nothing found. Paste an image address if you have one.</p>')
-        words = " ".join(dict.fromkeys(x for x in (g["artist"], folder_name(g["folder"]) or g["album"]) if x))
+        words = " ".join(dict.fromkeys(x for x in (
+            g["artist"], "" if combine else folder_name(g["folder"]), "" if not combine and folder_name(g["folder"]) else g["album"]) if x))
         look_up = "https://www.google.com/search?" + urllib.parse.urlencode({"udm": 2, "q": words + " album cover"})
-        out.append(f'<section data-g={i}><h2>{e(g["album"])}</h2><p>{e(g["artist"]) or "Unknown artist"}</p>'
-                   f'<p class=dim>{need} &middot; {e(g["folder"])}</p>{note}'
+        out.append(f'<section data-g={i}{" class=whole" if combine else ""}><h2>{e(g["album"])}</h2><p>{e(g["artist"]) or "Unknown artist"}</p>'
+                   f'<p class=dim>{need} &middot; {e(g["folder"])}</p>{combine_summary(g) if combine else ""}{note}'
                    f'<div class=row>{"".join(cards)}</div>'
                    f'<p><a href="{e(look_up)}" target=_blank rel=noreferrer>Search Google Images for this album</a></p>'
-                   f'<input type=url aria-label="Image address" placeholder="Or paste an image address (overrides the choice above)">'
+                   f'<input type=url aria-label="Image address" placeholder="Or paste an image address ({"combines the set using that picture" if combine else "overrides the choice above"})">'
                    '<div class=pv role=status><img alt="Pasted cover"><span></span></div></section>')
-    bad = "" if not problems else ("<section><h2>Files skipped</h2>" + "".join(
+    joining = any("combine" in g for g in groups)
+    title = "Review discs to combine" if joining else "Review album covers"
+    intro = ("Choose the cover for each combined album, or Don't combine to leave it alone." if joining else
+             "Albums that need your decision are first. Confident matches are already selected.")
+    bad = "" if not problems else (f"<section><h2>{'Left alone, for you to check' if joining else 'Files skipped'}</h2>" + "".join(
         f"<p class=dim>{e(p)}: {e(why)}</p>" for p, why in problems) + "</section>")
     return (f'<!DOCTYPE html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width">'
-            f'<title>Review album covers</title><style>{CSS}</style><h1>Review album covers</h1>'
-            f'<p>Albums that need your decision are first. Confident matches are already selected. '
-            f'Nothing is written until you click Apply.</p>{"".join(out)}{bad}'
-            f'<footer><span id=msg role=status></span><button id=go>Apply covers</button></footer>'
+            f'<title>{title}</title><style>{CSS}</style><h1>{title}</h1>'
+            f'<p>{intro} '
+            f'Nothing is written until you click {"Combine selected" if joining else "Apply"}.</p>{"".join(out)}{bad}'
+            f'<footer><span id=msg role=status></span><button id=go>{"Combine selected" if joining else "Apply covers"}</button></footer>'
             f'<script>const T="{token}";{JS}</script></html>')
 
 
@@ -1114,8 +1637,9 @@ def make_server(groups, problems, log_path):
                     return self.send(409, "{}")
                 state["total"], state["done"] = len(choices), 0
                 state["songs"], state["saved"], state["errors"] = 0, 0, []
-            print("\nApplying covers...")
-            threading.Thread(target=apply_choices, args=(groups, choices, state, log_path)).start()
+            joining = any("combine" in g for g in groups)
+            print("\nCombining albums..." if joining else "\nApplying covers...")
+            threading.Thread(target=apply_combine if joining else apply_choices, args=(groups, choices, state, log_path)).start()
             self.send(200, "{}")
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
@@ -1132,11 +1656,13 @@ def main():
                     help="rename cover images to cover.*, remove duplicates, collapse Album/Album folders")
     ap.add_argument("--match", action="store_true",
                     help="find songs whose embedded art differs from the folder's cover.* file")
+    ap.add_argument("--combine", action="store_true",
+                    help="join the discs of multi-disc sets into single albums")
     ap.add_argument("--onlynocover", action="store_true",
                     help="only look at folders that have no cover.* image file")
     a = ap.parse_args()
-    if a.tidy + a.onlynocover + a.match > 1:
-        ap.error("use only one of --tidy, --onlynocover and --match at a time")
+    if a.tidy + a.onlynocover + a.match + a.combine > 1:
+        ap.error("use only one of --tidy, --onlynocover, --match and --combine at a time")
     if a.undo:
         return undo(a.undo)
     if not a.folder or not Path(a.folder).is_dir():
@@ -1148,7 +1674,10 @@ def main():
         return tidy(a.folder, log_path)
 
     print("Scanning...")
-    if a.match:
+    if a.combine:
+        groups, problems = scan_combine(a.folder)
+        print(f"{len(groups)} multi-disc sets can be combined.\n")
+    elif a.match:
         groups, problems, total = scan_match(a.folder)
         print(f"{len(groups)} albums have songs that don't match their cover file.\n")
     else:
@@ -1156,10 +1685,10 @@ def main():
         print(f"{total} MP3s found. {len(groups)} albums "
           + ("are in folders with no cover file.\n" if a.onlynocover else "have songs with no cover.\n"))
     for p, why in problems:
-        print(f"  SKIPPED {p}: {why}")
+        print(f"  {'LEFT ALONE' if a.combine else 'SKIPPED'} {p}: {why}")
     if not groups:
         return
-    for i, g in enumerate([] if a.match else groups, 1):
+    for i, g in enumerate([] if a.match or a.combine else groups, 1):
         print(f"[{i}/{len(groups)}] {g['artist']} - {g['album']} ... ", end="", flush=True)
         if any(c["strong"] for c in g["candidates"]):
             print("using your own cover")
