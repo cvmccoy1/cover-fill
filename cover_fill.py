@@ -2,7 +2,8 @@
 """cover_fill.py - find and embed missing album covers in MP3 files.
 
     py -m pip install mutagen pillow
-    py cover_fill.py --tidy "C:\\path\\to\\Music"   rename cover files to cover.*, remove extras
+    py cover_fill.py --tidy "C:\\path\\to\\Music"   rename cover files to cover.*, remove extras,
+                                                 and collapse Album\\Album folders
     py cover_fill.py "C:\\path\\to\\Music"          search, review in browser, apply
     py cover_fill.py --onlynocover "C:\\path\\to\\Music"   same, but only folders with no cover.* file
     py cover_fill.py --match "C:\\path\\to\\Music"  find songs whose art differs from the cover.* file
@@ -13,7 +14,7 @@ Only MP3s with NO embedded cover are changed, except by --match, which can
 replace art you tell it to. No other tags are ever changed.
 cover.jpg/.png is also saved in the album folder if there isn't one already.
 Covers come from the public Deezer and iTunes search services; the only thing
-sent to them is the artist and album text.
+sent to them is artist, album, folder and song names.
 """
 import argparse
 import difflib
@@ -143,60 +144,156 @@ def artist_score(want, got):
     return ratio(a, b)
 
 
-def search_deezer(q):
-    url = "https://api.deezer.com/search/album?" + urllib.parse.urlencode({"q": q, "limit": 10})
-    for r in json.loads(http_get(url)).get("data", []):
-        if r.get("cover_xl"):
-            yield {"album": r.get("title", ""), "artist": r.get("artist", {}).get("name", ""),
-                   "thumb": r.get("cover_medium") or r["cover_xl"], "url": r["cover_xl"],
-                   "source": "Deezer"}
-
-
-def search_itunes(q):
+def get_json(url):
     global _last_itunes
-    wait = ITUNES_GAP - (time.monotonic() - _last_itunes)
-    if _last_itunes and wait > 0:
-        time.sleep(wait)
-    _last_itunes = time.monotonic()
+    if "itunes.apple.com" in url:
+        wait = ITUNES_GAP - (time.monotonic() - _last_itunes)
+        if _last_itunes and wait > 0:
+            time.sleep(wait)
+        _last_itunes = time.monotonic()
+    data = json.loads(http_get(url))
+    if data.get("error"):
+        raise ValueError(data["error"].get("message", "service error"))
+    return data
+
+
+def deezer_album(r, artist=""):
+    return {"id": r.get("id"), "album": r.get("title", ""),
+            "artist": r.get("artist", {}).get("name", "") or artist,
+            "thumb": r.get("cover_medium") or r["cover_xl"], "url": r["cover_xl"], "source": "Deezer"}
+
+
+def itunes_album(r):
+    art = r["artworkUrl100"]
+    return {"id": r.get("collectionId"), "album": r.get("collectionName", ""),
+            "artist": r.get("collectionArtistName") or r.get("artistName", ""),
+            "thumb": art.replace("100x100", "250x250"),
+            "url": art.replace("100x100", "800x800"), "source": "iTunes"}
+
+
+def search_deezer(q, songs=False):
+    kind = "track" if songs else "album"
+    url = f"https://api.deezer.com/search/{kind}?" + urllib.parse.urlencode({"q": q, "limit": 25 if songs else 10})
+    for r in get_json(url).get("data", []):
+        al = r.get("album", {}) if songs else r
+        if al.get("cover_xl"):
+            yield deezer_album(al, r.get("artist", {}).get("name", ""))
+
+
+def search_itunes(q, songs=False):
     url = "https://itunes.apple.com/search?" + urllib.parse.urlencode(
-        {"term": q, "entity": "album", "limit": 10, "country": "US"})
-    for r in json.loads(http_get(url)).get("results", []):
-        art = r.get("artworkUrl100")
-        if art:
-            yield {"album": r.get("collectionName", ""), "artist": r.get("artistName", ""),
-                   "thumb": art.replace("100x100", "250x250"),
-                   "url": art.replace("100x100", "800x800"), "source": "iTunes"}
+        {"term": q, "entity": "song" if songs else "album", "limit": 25 if songs else 10, "country": "US"})
+    for r in get_json(url).get("results", []):
+        if r.get("artworkUrl100") and r.get("collectionId"):
+            yield itunes_album(r)
 
 
-def find_candidates(album, artist):
+def track_list(c):
+    """Song titles on a candidate album."""
+    if c["source"] == "Deezer":
+        d = get_json(f"https://api.deezer.com/album/{c['id']}")
+        c["artist"] = d.get("artist", {}).get("name", "") or c["artist"]
+        return [t.get("title", "") for t in d.get("tracks", {}).get("data", [])]
+    d = get_json(f"https://itunes.apple.com/lookup?id={c['id']}&entity=song&limit=200&country=US")
+    return [t.get("trackName", "") for t in d.get("results", []) if t.get("wrapperType") == "track"]
+
+
+def title_forms(t):
+    return {f for f in (norm(t), norm(strip_extras(t))) if f}
+
+
+def songs_in_common(mine, theirs):
+    pool, hits = [title_forms(t) for t in theirs], 0
+    for t in mine:
+        forms = title_forms(t)
+        k = next((i for i, p in enumerate(pool) if forms & p), None)
+        if k is None:
+            k = next((i for i, p in enumerate(pool) if any(ratio(x, y) >= 0.88 for x in forms for y in p)), None)
+        if k is not None:
+            hits += 1
+            pool.pop(k)
+    return hits
+
+
+def folder_name(folder):
+    """Folder name without years and track-style numbering."""
+    n = re.sub(r"[\(\[]?\b(19|20)\d\d\b[\)\]]?", " ", Path(folder).name).replace("_", " ")
+    n = " ".join(n.split()).strip(" -")
+    return "" if re.fullmatch(r"(disc|disk|cd)?\s*\d*", n, re.I) else n
+
+
+def find_candidates(album, artist, titles=(), folder=""):
     """Return (best candidates first, list of service errors)."""
-    found, errors, seen = [], [], set()
-    short = strip_extras(album)
-    for name, fn in (("Deezer", search_deezer), ("iTunes", search_itunes)):
-        queries = [f"{artist} {short}".strip()]
-        if artist:
-            queries.append(short)
-        for q in queries:
-            try:
-                results = list(fn(q))
-            except Exception as e:
-                errors.append(f"{name}: {e}")
+    found, errors, down = {}, [], set()
+    names = [album] + ([folder] if folder and norm(folder) != norm(album) else [])
+    if folder and " - " in folder:
+        names.append(folder.split(" - ", 1)[1])          # "Artist - Album" folders
+    services = {"Deezer": search_deezer, "iTunes": search_itunes}
+
+    def ask(name, fn, *args):
+        if name in down:
+            return []
+        try:
+            got = fn(*args)
+            return got if isinstance(got, list) else list(got)
+        except Exception as e:
+            down.add(name)
+            errors.append(f"{name}: {e}")
+            return []
+
+    def add(c, seen_songs=0):
+        k = found.setdefault(c["url"], c)
+        if k is c:
+            c["al"] = max(album_score(n, c["album"]) for n in names)
+            c["ar"] = artist_score(artist, c["artist"])
+            c["score"] = 0.65 * c["al"] + 0.35 * c["ar"]
+            c["strong"] = c["al"] >= STRONG and c["ar"] >= 0.7
+            c["seen"] = 0
+        k["seen"] += seen_songs
+
+    def verify(name, limit):
+        """Compare song lists; the surest way to tell albums apart."""
+        todo = [c for c in found.values() if c["source"] == name and "hits" not in c]
+        todo.sort(key=lambda c: (c["seen"], c["score"]), reverse=True)
+        for c in todo[:limit]:
+            theirs = ask(name, track_list, c)
+            if not theirs:
+                continue
+            c["hits"] = hits = songs_in_common(titles, theirs)
+            mine, whole = hits / len(titles), hits / len(theirs)
+            c["score"] = 0.6 * mine + 0.25 * whole + 0.15 * c["al"]
+            c["strong"] = hits >= 4 and mine >= 0.8 and (whole >= 0.8 or c["al"] >= 0.7)
+            c["source"] += f", {hits} of {len(titles)} songs match"
+            if name == "iTunes" and c["strong"] and whole >= 0.8:   # slow service
+                return
+
+    done = lambda: any(c["strong"] for c in found.values())
+    for name, fn in services.items():                    # 1. by album and artist
+        short = strip_extras(album)
+        for q in dict.fromkeys(x for x in (f"{artist} {short}".strip(), short, strip_extras(names[-1])) if x):
+            for c in ask(name, fn, q):
+                add(c)
+            if done():
                 break
-            for c in results:
-                if c["url"] in seen:
-                    continue
-                seen.add(c["url"])
-                al, ar = album_score(album, c["album"]), artist_score(artist, c["artist"])
-                c["score"] = 0.65 * al + 0.35 * ar
-                c["strong"] = al >= STRONG and ar >= 0.7
-                if al >= 0.5:
-                    found.append(c)
-            if any(c["strong"] for c in found):
-                break
-        if any(c["strong"] for c in found):
+        if done():
             break
-    found.sort(key=lambda c: (c["strong"], c["score"]), reverse=True)
-    return found[:5], errors
+    if not done() and len(titles) >= 2:                  # 2. by the songs themselves
+        for name, fn in services.items():
+            for t in titles[:4 if name == "Deezer" else 2]:
+                got = []
+                for extra in dict.fromkeys((artist, strip_extras(names[-1]))):
+                    got = ask(name, fn, f"{strip_extras(t)} {extra}".strip(), True)
+                    if got:
+                        break
+                for url, c in {c["url"]: c for c in got}.items():
+                    add(c, 1)
+            verify(name, 8 if name == "Deezer" else 3)
+            if done():
+                break
+    keep = [c for c in found.values() if c["strong"] or c.get("hits")
+            or ("hits" not in c and c["al"] >= 0.5)]     # drop albums sharing no songs
+    keep.sort(key=lambda c: (c["strong"], "hits" in c, c["score"]), reverse=True)
+    return keep[:6], errors
 
 
 # ---------- files ----------
@@ -216,6 +313,17 @@ def text(tags, key):
 
 def has_cover_file(names):
     return any(Path(n).stem.casefold() == "cover" and Path(n).suffix.lower() in IMAGES for n in names)
+
+
+def song_titles(items):
+    """Titles from tags, or from file names; ignores ones like 'Track 01'."""
+    out = []
+    for p, tags in items:
+        for t in (text(tags, "TIT2"), re.sub(r"^\s*(\d+[-.])?\d{1,3}[\s._-]+", "", p.stem).split(" - ")[-1]):
+            if t and not re.fullmatch(r"(audio\s*)?(track|title|unknown|untitled)?[\s_-]*\d*", t, re.I):
+                out.append(t)
+                break
+    return out
 
 
 def scan(root, only_no_cover=False):
@@ -265,6 +373,7 @@ def scan(root, only_no_cover=False):
                 "album": pick("TALB") or Path(folder).name,
                 "artist": pick("TPE2", "TPE1") or (
                     Path(folder).parent.name if Path(folder) != Path(root) else ""),
+                "titles": song_titles(items),
                 "candidates": cands, "single": len(by_album) == 1, "errors": []})
     return groups, problems, total
 
@@ -379,6 +488,12 @@ def save_art(song, frame, log_path):
 def undo(log_file):
     log = json.loads(Path(log_file).read_text(encoding="utf-8"))
     moves = log.get("moves", [])
+    for entry in reversed(log.get("flattened", [])):
+        try:
+            unflatten(*entry)
+            print("Restored nested folder:", entry[0])
+        except Exception as e:
+            print("  ERROR", entry[0], e)
     n = 0
     for f in log["files"]:
         try:
@@ -523,8 +638,112 @@ def plan_tidy(root):
     return plans, notes
 
 
-def run_tidy(plans, log_path):
-    log, errors = {"files": [], "covers": [], "moves": []}, 0
+JUNK = {"thumbs.db", "desktop.ini", ".ds_store"}
+
+
+def is_dir(p):
+    return p.is_dir() and not p.is_symlink()
+
+
+def same_name(a, b):
+    return a.casefold() == b.casefold() or (norm(a) != "" and norm(a) == norm(b))
+
+
+def folder_artist(folder):
+    """Artist from the first tagged song at or below a folder; None if there are no songs."""
+    found = None
+    for here, dirs, names in os.walk(folder):
+        dirs.sort()
+        for n in sorted(names):
+            if Path(n).suffix.lower() in AUDIO and not n.startswith("._"):
+                found = found or ""
+                try:
+                    t = AudioFile(Path(here, n), easy=True) or {}
+                    who = (t.get("albumartist") or t.get("artist") or [""])[0]
+                except Exception:
+                    who = ""
+                if who:
+                    return who
+    return found
+
+
+def plan_folders(root):
+    """Find Album\\Album chains. Returns ([(outer, [inner names])], notes), deepest first."""
+    plans, notes = [], []
+
+    def visit(folder):
+        for child in sorted(p for p in folder.iterdir() if is_dir(p)):
+            chain, last = [], child
+            while True:
+                inside = [p for p in last.iterdir() if p.name.casefold() not in JUNK]
+                if len(inside) == 1 and is_dir(inside[0]) and same_name(inside[0].name, last.name):
+                    last = inside[0]
+                    chain.append(last.name)
+                    continue
+                twin = [p for p in inside if is_dir(p) and same_name(p.name, last.name)]
+                if twin:
+                    notes.append((str(last), f"has a folder of the same name inside, but also other items: "
+                                  f"{', '.join(sorted(p.name for p in inside if p != twin[0])[:3])}"))
+                break
+            outer = child
+            if chain:
+                artist = folder_artist(last)
+                bare = lambda x: re.sub(r"^the ", "", norm(x))
+                if artist is None:
+                    chain = []                       # no songs in there: not ours to judge
+                elif artist and bare(artist) == bare(child.name) and not same_name(folder.name, child.name):
+                    # Artist\\Album with a self-titled album: keep two levels
+                    outer, chain = child / chain[0], chain[1:]
+                    if not chain:
+                        notes.append((str(child), "looks like an artist folder with a self-titled album; left alone"))
+            visit(last)
+            if chain:
+                plans.append((outer, chain))
+
+    visit(Path(root))
+    return plans, notes
+
+
+def flatten(outer, chain, log_path, log):
+    """Turn outer\\inner\\songs into outer\\songs by renaming, so no files are copied."""
+    outer = Path(outer)
+    levels = [outer]
+    for n in chain:
+        levels.append(levels[-1] / n)
+    temp = outer.with_name(f"_cover_fill_{secrets.token_hex(4)}")
+    junk = {"moves": []}
+    levels[-1].rename(temp)
+    try:
+        for level in reversed(levels[:-1]):
+            for p in list(level.iterdir()):
+                if p.name.casefold() in JUNK:
+                    set_aside(p, log_path, junk)
+            level.rmdir()                            # only works on an empty folder
+        temp.rename(outer)
+    except OSError:
+        levels[-2].mkdir(parents=True, exist_ok=True)
+        temp.rename(levels[-1])
+        for src, dst, attrs in reversed(junk["moves"]):
+            shutil.move(dst, src)
+            set_attrs(src, attrs)
+        raise
+    log["flattened"].append([str(outer), chain, junk["moves"]])
+
+
+def unflatten(outer, chain, junk):
+    outer = Path(outer)
+    temp = outer.with_name(f"_cover_fill_{secrets.token_hex(4)}")
+    outer.rename(temp)
+    inner = outer.joinpath(*chain)
+    inner.parent.mkdir(parents=True)
+    temp.rename(inner)
+    for src, dst, attrs in reversed(junk):
+        shutil.move(dst, src)
+        set_attrs(src, attrs)
+
+
+def run_tidy(plans, folders, log_path):
+    log, errors = {"files": [], "covers": [], "moves": [], "flattened": []}, 0
     for p in plans:
         try:
             for x in p["extra"]:
@@ -537,12 +756,21 @@ def run_tidy(plans, log_path):
             errors += 1
             print(f"  ERROR {p['folder']}: {e}")
         log_path.write_text(json.dumps(log, indent=1), encoding="utf-8")
+    for outer, chain in folders:                     # last, so the paths above stay valid
+        try:
+            flatten(outer, chain, log_path, log)
+        except Exception as e:
+            errors += 1
+            print(f"  ERROR {outer}: {e}")
+        log_path.write_text(json.dumps(log, indent=1), encoding="utf-8")
     return log, errors
 
 
 def tidy(root, log_path):
-    print("Looking at image files...\n")
+    print("Looking at folders and image files...\n")
+    folders, folder_notes = plan_folders(root)
     plans, notes = plan_tidy(root)
+    notes = folder_notes + notes
     for p in plans:
         k = p["keep"]
         print(p["folder"])
@@ -551,18 +779,23 @@ def tidy(root, log_path):
               + ("" if k["path"] == p["target"] else f"  ->  {p['target'].name}"))
         for x in p["extra"]:
             print(f"   remove {x['path'].name} ({x['size'][0]} x {x['size'][1]})")
+    if folders:
+        print("\nNESTED FOLDERS to collapse:")
+        for outer, chain in folders:
+            print(f"  {os.path.join(outer, *chain)}\n     ->  {outer}")
     if notes:
         print("\nLEFT ALONE, for you to check:")
         for folder, why in notes:
             print(f"  {folder}\n     {why}")
-    if not plans:
+    if not plans and not folders:
         return print("\nNothing to tidy.")
     extra = sum(len(p["extra"]) for p in plans)
     ren = sum(p["keep"]["path"] != p["target"] for p in plans)
-    print(f"\n{ren} files to rename and {extra} duplicates to remove, in {len(plans)} folders.")
+    print(f"\n{ren} images to rename, {extra} duplicate images to remove, "
+          f"{len(folders)} nested folders to collapse.")
     if input("Type yes to go ahead: ").strip().lower() != "yes":
         return print("Nothing was changed.")
-    log, errors = run_tidy(plans, log_path)
+    log, errors = run_tidy(plans, folders, log_path)
     print(f"\nDone, with {errors} errors.\nUndo log: {log_path}")
     if extra:
         print("Duplicates were moved to:\n  "
@@ -709,9 +942,12 @@ def page(groups, problems, token):
             '<p class=flag>Most songs disagree with the cover file. Pick the right picture.</p>' if match else
             '<p class=flag>Not sure about this one. Pick a cover or paste one.</p>' if g["candidates"]
             else '<p class=flag>Nothing found. Paste an image address if you have one.</p>')
+        words = " ".join(dict.fromkeys(x for x in (g["artist"], folder_name(g["folder"]) or g["album"]) if x))
+        look_up = "https://www.google.com/search?" + urllib.parse.urlencode({"udm": 2, "q": words + " album cover"})
         out.append(f'<section data-g={i}><h2>{e(g["album"])}</h2><p>{e(g["artist"]) or "Unknown artist"}</p>'
                    f'<p class=dim>{need} &middot; {e(g["folder"])}</p>{note}'
                    f'<div class=row>{"".join(cards)}</div>'
+                   f'<p><a href="{e(look_up)}" target=_blank rel=noreferrer>Search Google Images for this album</a></p>'
                    f'<input type=url aria-label="Image address" placeholder="Or paste an image address (overrides the choice above)">'
                    '<div class=pv role=status><img alt="Pasted cover"><span></span></div></section>')
     bad = "" if not problems else ("<section><h2>Files skipped</h2>" + "".join(
@@ -791,7 +1027,7 @@ def main():
     ap.add_argument("folder", nargs="?", help="music folder to scan, including subfolders")
     ap.add_argument("--undo", metavar="LOG", help="reverse an earlier run")
     ap.add_argument("--tidy", action="store_true",
-                    help="rename cover images to cover.* and remove duplicates")
+                    help="rename cover images to cover.*, remove duplicates, collapse Album/Album folders")
     ap.add_argument("--match", action="store_true",
                     help="find songs whose embedded art differs from the folder's cover.* file")
     ap.add_argument("--onlynocover", action="store_true",
@@ -826,7 +1062,7 @@ def main():
         if any(c["strong"] for c in g["candidates"]):
             print("using your own cover")
             continue
-        found, g["errors"] = find_candidates(g["album"], g["artist"])
+        found, g["errors"] = find_candidates(g["album"], g["artist"], g["titles"], folder_name(g["folder"]))
         g["candidates"] = found + g["candidates"]
         print("found" if any(c["strong"] for c in g["candidates"]) else
               "needs your review" if g["candidates"] else "nothing found",
