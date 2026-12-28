@@ -59,7 +59,7 @@ For each set you combine:
 - Except with `--match` and `--combine`, it adds covers only to MP3s that have none, and leaves all other tags alone.
 - `--match` replaces the art in songs that differ from the picture you choose. If you choose the songs' own art, it replaces the `cover` file too.
 - It saves a `cover.jpg` or `cover.png` in the album folder if there's no `cover` image of any type. A `.jpg` or `.png` cover file under 300 pixels is replaced if you choose a better image.
-- Tidy collapses a folder only when it holds nothing but a folder of the same name. An artist folder with a self-titled album, such as `Boston\Boston`, is left alone.
+- Tidy collapses a folder only when it holds nothing but a folder of the same name. An artist folder with a self-titled album, such as `Boston\Boston`, is left alone. A name ending in a disc label, such as `Greatest Hits CD 1`, is never taken for an artist.
 - Tidy moves duplicates to a `cover_fill_removed_...` folder rather than deleting them.
 
 Logs and removed files are written to the folder you run the command from. Undo needs both, so keep them until you're happy with the result. If you did several runs, undo the most recent first.

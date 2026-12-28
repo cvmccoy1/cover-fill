@@ -51,7 +51,7 @@ Each candidate has `album`, `artist`, `source` and `strong`, plus either `data` 
 ## Things that are easy to break
 
 - **Tidy order:** images are handled before folders are collapsed, because the image plan uses the original paths. `undo()` reverses that, restoring folders first.
-- **Self-titled albums:** `Boston\Boston` may be Artist\Album, which Plex needs. `plan_folders()` checks the artist tag before collapsing.
+- **Self-titled albums:** `Boston\Boston` may be Artist\Album, which Plex needs. `plan_folders()` checks the artist tag before collapsing, except for names ending in a disc label, which can't be artists.
 - **`same_picture()` thresholds** are shared by `--tidy` and `--match`. The maximum-difference test is there for mostly black covers.
 - **iTunes is limited** to roughly 20 searches a minute, so `get_json()` spaces out the calls. Deezer is tried first because it's faster. Neither needs a key.
 - **`JS` and `CSS` are plain strings** inserted into an f-string by `page()`. Don't turn them into f-strings; their braces would break.

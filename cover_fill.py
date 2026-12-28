@@ -799,7 +799,8 @@ def plan_folders(root):
                 bare = lambda x: re.sub(r"^the ", "", norm(x))
                 if artist is None:
                     chain = []                       # no songs in there: not ours to judge
-                elif artist and bare(artist) == bare(child.name) and not same_name(folder.name, child.name):
+                elif (artist and bare(artist) == bare(child.name) and not same_name(folder.name, child.name)
+                      and split_disc(child.name)[1] is None):        # no artist is named "... CD 1"
                     # Artist\\Album with a self-titled album: keep two levels
                     outer, chain = child / chain[0], chain[1:]
                     if not chain:
