@@ -41,7 +41,7 @@ It searches by album and artist first. If that isn't conclusive, it searches by 
 `--combine` finds two kinds of set:
 
 - one folder with songs from every disc, named like `1-01 Song` and `2-01 Song`
-- a folder for each disc, side by side, with names ending in `Disc 1`, `[Disc 2]`, `CD 2` and so on
+- a folder for each disc, side by side, with names ending in `Disc 1`, `[Disc 2]`, `CD 2` and so on. Letters (`Disc A` to `Disc H`) and words (`Disc One` to `Disc Ten`) work too, and the review page shows them as numbers
 
 The review page shows each set's new album name, folder name, file names and track numbers, with the art from every disc. If the discs' art looks the same, a picture is already selected. Otherwise the set is left alone unless you pick one. Choose **Don't combine** to keep a set as it is.
 
