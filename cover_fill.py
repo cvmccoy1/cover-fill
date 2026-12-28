@@ -1018,9 +1018,11 @@ def scan_match(root):
 
 # ---------- combine multi-disc sets ----------
 DISC_WORDS = "one two three four five six seven eight nine ten".split()
-DISC_LETTERS = "abcdefgh"                                # stops before I, which could be a Roman numeral
+DISC_ROMAN = "i ii iii iv v vi vii viii ix x".split()
+DISC_LETTERS = list("abcdefgh")                          # stops before I, which is taken as a Roman numeral
+DISC_LABELS = {x: n for kind in (DISC_WORDS, DISC_ROMAN, DISC_LETTERS) for n, x in enumerate(kind, 1)}
 DISC = re.compile(r"[\s,:;-]*[\(\[]?\s*\b(?:disc|disk|cd)(?:\s*#?\s*(\d{1,2})(?:\s*of\s*\d+)?|\s+("
-                  + "|".join(DISC_WORDS) + f"|[{DISC_LETTERS}]" + r"))\s*[\)\]]?\s*$", re.I)
+                  + "|".join(DISC_LABELS) + r"))\s*[\)\]]?\s*$", re.I)
 DISC_SONG = re.compile(r"(\d{1,2})-(\d{1,3})(?!\d)")      # "2-01 Mass"
 NUMBERED = re.compile(r"(\d{1,3})(?!\d)")                 # "01 Mass"
 
@@ -1030,14 +1032,12 @@ class Unclear(Exception):
 
 
 def split_disc(name):
-    """"Album [Disc 2]", "Album Disc B" and "Album Disc Two" give ("Album", 2).
+    """"Album [Disc 2]", "Album Disc B", "Album Disc II" and "Album Disc Two" give ("Album", 2).
     A name with no disc label gives (name, None)."""
     m = DISC.search(name or "")
     if not m:
         return name or "", None
-    label = (m[2] or "").lower()
-    number = int(m[1]) if m[1] else (DISC_WORDS if label in DISC_WORDS else DISC_LETTERS).index(label) + 1
-    return name[:m.start()].strip(), number
+    return name[:m.start()].strip(), int(m[1]) if m[1] else DISC_LABELS[m[2].lower()]
 
 
 class Song:
